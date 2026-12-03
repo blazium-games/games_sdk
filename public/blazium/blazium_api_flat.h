@@ -32,6 +32,43 @@ S_API const char *S_CALLTYPE BlaziumAPI_LobbyStatus(const char *lobby_id);
 S_API const char *S_CALLTYPE BlaziumAPI_FetchIce(const char *session_id);
 S_API const char *S_CALLTYPE BlaziumAPI_LobbySeat();
 S_API const char *S_CALLTYPE BlaziumAPI_LeaveLobby();
+// Asks the host for a short-lived token for this game. audience is "sapi" (Scripted API) or "lobby".
+// Returns {"ok":true,"token":"...","audience":"sapi","game_uid":"...","expires_at":"<RFC3339>","expires_in":<seconds>}
+// or {"ok":false,"code":"...","error":"..."}. The SDK never mints a token; the host asks blazium.games. A token is
+// reused until a minute before it expires. Send it as "Authorization: Bearer <token>" and treat it as a secret.
+// Codes: bad_audience, not_logged_on, no_host, host_too_old, server_mode, user_changed, or the host's own refusal.
+S_API const char *S_CALLTYPE BlaziumAPI_RequestToken(const char *audience);
+// Drops every cached token, so the next BlaziumAPI_RequestToken asks again (use it after a 401).
+S_API void S_CALLTYPE BlaziumAPI_ForgetTokens();
+// ---- Sign-in without a launcher -----------------------------------------------------------------
+// For a game whose game.blaze says "mode": "standalone": a phone, a console, a web or desktop game
+// with the SDK but no Blazium launcher on the machine. BlaziumAPI_InitFlat succeeds with nobody signed
+// in; sign the player in, then BlaziumAPI_RunCallbacks keeps the session fresh.
+//
+//   BlaziumAPI_StartLogin()  -> {"ok":true,"state":"starting"}  (again while waiting: same answer)
+//   BlaziumAPI_LoginState()  -> poll once a frame or twice a second:
+//       {"ok":true,"state":"waiting","logged_on":false,"login_url":"...","user_code":"ABCD-EFGH",
+//        "verification_url":"https://blazium.games/connect","expires_in":1800}
+//     Show login_url as a link or a QR code. On a console or TV show user_code and verification_url.
+//     state is idle, starting, waiting, pending (signed in; the account has a step left on the website,
+//     named by "gate"), complete (logged_on is true), failed ("error" says why) or cancelled.
+//   BlaziumAPI_CancelLogin() ends a sign-in in progress.
+//   BlaziumAPI_Logout()      ends the session and forgets the saved copy.
+// A launcher-run game gets {"ok":false,"code":"host_too_old"} or the launcher's own answer, so call
+// these only when the game runs standalone.
+S_API const char *S_CALLTYPE BlaziumAPI_StartLogin();
+S_API const char *S_CALLTYPE BlaziumAPI_LoginState();
+S_API const char *S_CALLTYPE BlaziumAPI_CancelLogin();
+S_API const char *S_CALLTYPE BlaziumAPI_Logout();
+// The session token, for a platform secure store. Treat it as a password. Empty when nobody is signed in.
+S_API const char *S_CALLTYPE BlaziumAPI_ExportSession();
+// Puts back a session from BlaziumAPI_ExportSession once the Blazium service accepts it (this call waits
+// for that answer). {"ok":true} or {"ok":false,"code":"unusable"}, also when the service cannot be reached.
+S_API const char *S_CALLTYPE BlaziumAPI_RestoreSession(const char *token);
+// A dedicated server or game backend asks who a player is, from the "server" token the player's game
+// sent it (BlaziumAPI_RequestToken("server")). Needs the game's server key and no host. A token works once.
+// Returns {"ok":true,"user_uid":"...","game_uid":"..."} or {"ok":false,"code":"...","error":"..."}.
+S_API const char *S_CALLTYPE BlaziumGameServer_VerifyPlayer(const char *server_key, const char *token);
 S_API const char *S_CALLTYPE BlaziumAPI_SignInWithSteamTicket(const char *ticket);
 S_API const char *S_CALLTYPE BlaziumAPI_GetSteamId();
 S_API const char *S_CALLTYPE BlaziumAPI_GetSteamExpires();

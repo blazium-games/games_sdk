@@ -10,6 +10,8 @@ public:
 	virtual const char *GetAvatarUrl() = 0;
 	virtual const char *GetUsername() = 0;
 	virtual const char *GetGameUid() = 0;
+	virtual const char *RequestToken(const char *audience) = 0;
+	virtual void ForgetTokens() = 0;
 	virtual const char *SignInWithSteamTicket(const char *ticket) = 0;
 	virtual const char *GetSteamId() = 0;
 	virtual const char *GetSteamExpires() = 0;
@@ -40,12 +42,21 @@ public:
 	const char *GetAvatarUrl() override { return BlaziumAPI_IBlaziumUser_GetAvatarUrl(); }
 	const char *GetUsername() override { return BlaziumAPI_IBlaziumUser_GetUsername(); }
 	const char *GetGameUid() override { return BlaziumAPI_IBlaziumUser_GetGameUid(); }
+	const char *RequestToken(const char *audience) override { return BlaziumAPI_RequestToken(audience); }
+	void ForgetTokens() override { BlaziumAPI_ForgetTokens(); }
 	const char *SignInWithSteamTicket(const char *ticket) override { return BlaziumAPI_SignInWithSteamTicket(ticket); }
 	const char *GetSteamId() override { return BlaziumAPI_GetSteamId(); }
 	const char *GetSteamExpires() override { return BlaziumAPI_GetSteamExpires(); }
 	const char *ReportBug(const char *message, const char *client_version, const char *os_name, const char *arch, const char *log_text) override {
 		return BlaziumAPI_ReportInGameBug(message, client_version, os_name, arch, log_text, "", "");
 	}
+	// Sign-in without a launcher (game.blaze mode "standalone"). See blazium_api_flat.h.
+	const char *StartLogin() { return BlaziumAPI_StartLogin(); }
+	const char *LoginState() { return BlaziumAPI_LoginState(); }
+	const char *CancelLogin() { return BlaziumAPI_CancelLogin(); }
+	const char *Logout() { return BlaziumAPI_Logout(); }
+	const char *ExportSession() { return BlaziumAPI_ExportSession(); }
+	const char *RestoreSession(const char *token) { return BlaziumAPI_RestoreSession(token); }
 	const char *BugNotices() { return BlaziumAPI_BugNotices(); }
 	const char *AckBugNotices(const char *uids_json) { return BlaziumAPI_AckBugNotices(uids_json); }
 	const char *Ownership(const char *edition, const char *listing_uid) override { return BlaziumAPI_Ownership(edition, listing_uid); }
