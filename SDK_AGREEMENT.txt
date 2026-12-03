@@ -1,4 +1,4 @@
-Blazium Games SDK Redistribution Agreement (DRAFT, needs legal review before external use)
+Blazium Games SDK Redistribution Agreement
 
 Applies to blazium_api64.dll, blazium_api64.lib and libblazium_api.so (the "SDK Libraries"),
 published by Divine Games, Inc. ("Blazium Games"). By using or redistributing the SDK
