@@ -1,0 +1,35 @@
+Blazium Games SDK Redistribution Agreement (DRAFT, needs legal review before external use)
+
+Applies to blazium_api64.dll, blazium_api64.lib and libblazium_api.so (the "SDK Libraries"),
+published by Divine Games, Inc. ("Blazium Games"). By using or redistributing the SDK
+Libraries you accept these terms.
+
+1. Grant. Blazium Games grants you a non-exclusive, worldwide, royalty-free, non-transferable
+   license to (a) use the SDK Libraries to build and test games, mods and tools that run on
+   Blazium Games, and (b) redistribute the SDK Libraries, unmodified, as part of a game, mod
+   or tool that you distribute.
+
+2. Restrictions. You may not: (a) modify the SDK Libraries or remove their signatures or
+   notices; (b) redistribute them on their own, or in a form that lets others use them apart
+   from your game; (c) reverse engineer, decompile or disassemble them, except to the extent
+   the law allows despite this restriction; (d) use them, or write a substitute for the host
+   they connect to, in order to avoid ownership, license or ban checks of Blazium Games, or
+   to read or alter another player's session; (e) use them in a way that breaks the law or the
+   Blazium Games terms of service.
+
+3. Headers and samples. The public headers, schema and samples are under the MIT license in
+   LICENSE-MIT.txt, not this agreement.
+
+4. Ownership. Blazium Games keeps all rights in the SDK Libraries. No trademark license is
+   granted, except to state truthfully that your game works with Blazium Games.
+
+5. No warranty. The SDK Libraries are provided "as is", without warranty of any kind. To the
+   extent the law allows, Blazium Games is not liable for indirect or consequential loss.
+
+6. Termination. These rights end if you breach this agreement. Then you must stop
+   distributing the SDK Libraries. Copies already shipped to players in a game released
+   before the breach may stay in use.
+
+7. Security. Report vulnerabilities privately through the support advisory form at
+   https://github.com/blazium-games/support/security/advisories/new, or by email to
+   support@blazium.games with "Security" in the subject.

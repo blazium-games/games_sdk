@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://blazium.games/schema/blaze/v1.json",
+  "title": "Blazium game configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["game_uid"],
+  "properties": {
+    "game_uid": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Asset UID of this game on blazium.games. Same value as BLAZIUM_GAMES_APP_ID."
+    }
+  }
+}
