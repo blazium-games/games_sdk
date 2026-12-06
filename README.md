@@ -26,6 +26,10 @@ Building the shared library yourself is not supported, because the source is pri
 
 Ship `blazium_api64.dll` or `libblazium_api.so` next to the game executable, with `game.blaze`. Link the import library on Windows. Include `public/` on the header path. Godot, Unity and Unreal use their own packages ([games_plugin](https://github.com/blazium-games/games_plugin), [games_unity](https://github.com/blazium-games/games_unity), [games_unreal](https://github.com/blazium-games/games_unreal)) that call the same C API.
 
+## Web bridge
+
+A browser game uses [`web/blazium-sdk.js`](web/blazium-sdk.js). The play origin injects that script, so leave it out of the game zip. [web/README.md](web/README.md) lists `godotCall`, `godotOnEvent`, and the methods a page can call. [games_phaser](https://github.com/blazium-games/games_phaser) is a wrapper around the same object.
+
 ## How it connects
 
 The DLL does not call `api.blazium.online` when a launcher is present. `BlaziumAPI_Init` and `BlaziumGameServer_Init` read `game.blaze` beside the executable, then connect to a running Blazium host over `\\.\pipe\blazium` (Windows) or `$XDG_RUNTIME_DIR/blazium.sock` (Linux, otherwise `/tmp/blazium.sock`). That host is the Blazium Games launcher.
