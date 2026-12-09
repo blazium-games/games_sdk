@@ -4,6 +4,8 @@ A browser game talks to Blazium through `window.Blazium`. On the play origin (`h
 
 A local preview has no host page. `window.Blazium` is missing until you load this file yourself, and host calls then return `NO_HOST`. The same game should keep running. [games_phaser](https://github.com/blazium-games/games_phaser) is the worked example of that wrapper.
 
+Leave `blazium-sdk.js` out of the zip. A `web` or `phaser` pack may call only `https` and `wss` Blazium hosts. Do not read the play session. It stays in the `HttpOnly` cookie, and the document does not contain it. A lobby or Scripted API token from `/blazium/token` is not that session. A plain page is `web` / `"1"` / `custom`.
+
 The play origin serves a new copy only after `games_player` ships the same bytes. When this file's behavior changes, set `VERSION` here and `sdkVersion` in `games_player` to the same string.
 
 ## Calls
