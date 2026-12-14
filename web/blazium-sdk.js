@@ -570,7 +570,7 @@
         delete tokenInflight.sapi;
         continue;
       }
-      if ((res.status === 429 || res.status === 503) && attempt < MAX_RETRIES) {
+      if ((res.status === 429 || res.status === 503 || res.status === 504) && attempt < MAX_RETRIES) {
         var ra = parseFloat(headerOf(res, 'retry-after'));
         var wait = ra > 0 ? ra * 1000 : 500 * Math.pow(2, attempt);
         await sleep(Math.min(8000, wait));
