@@ -24,7 +24,7 @@ Download from [Releases](https://github.com/blazium-games/games_sdk/releases). E
 
 Building the shared library yourself is not supported, because the source is private. Use the release files.
 
-Ship `blazium_api64.dll` or `libblazium_api.so` next to the game executable, with `game.blaze`. Link the import library on Windows. Include `public/` on the header path. Godot, Unity and Unreal use their own packages ([games_plugin](https://github.com/blazium-games/games_plugin), [games_unity](https://github.com/blazium-games/games_unity), [games_unreal](https://github.com/blazium-games/games_unreal)) that call the same C API.
+Ship `blazium_api64.dll` or `libblazium_api.so` next to the game executable, with `game.blaze`. Link the import library on Windows. Include `public/` on the header path. Godot, Unity and Unreal use their own packages ([games_plugin](https://github.com/blazium-games/games_plugin), [games_unity](https://github.com/blazium-games/games_unity), [games_unreal](https://github.com/blazium-games/games_unreal)) that call the same C API. A Blazium Engine game loads this same library through the public `BlaziumGames` singleton. In launcher mode the library still talks to the launcher. The module is not a second host.
 
 ## Web bridge
 
