@@ -1,5 +1,5 @@
 /*
- * Blazium web bridge SDK, version 1.0.0.
+ * Blazium web bridge SDK, version 1.2.0.
  *
  * Served by the play origin as /blazium-sdk.js and loaded early in <head>. It defines window.Blazium.
  * Plain ES2017, no inline script needed. Loading it twice is harmless.
@@ -12,7 +12,7 @@
   'use strict';
   if (!win || (win.Blazium && win.Blazium.__bridge)) return;
 
-  var VERSION = '1.0.0';
+  var VERSION = '1.2.0';
   var PROTO = '1.0';
   var SAPI = 'https://sapi.blazium.online';
   var MANIFEST = 'https://api.blazium.online/api/v1/runtime/games/';
@@ -278,6 +278,7 @@
     tokens = { sapi: null, lobby: null };
     tokenInflight = {};
     iceCache = {};
+    closeLobby();
   }
   function onHostEvent(name, data) {
     if (name === 'auth.upgrade') {
@@ -674,6 +675,1300 @@
     }
   }
 
+  var PLAY_ROUTES = {
+    'bugs.report': '/blazium/bug',
+    'bugs.notices': '/blazium/bugs/notices',
+    'bugs.ack': '/blazium/bugs/notices/ack',
+    'patches.notices': '/blazium/patch/notices',
+    'patches.ack': '/blazium/patch/notices/ack',
+    'player.ownership': '/blazium/ownership',
+    'player.progress': '/blazium/progress',
+    'player.achievement': '/blazium/progress/write',
+    'player.stat': '/blazium/progress/write',
+    'player.event': '/blazium/progress/write',
+    'player.events': '/blazium/progress/write',
+    'player.transfer': '/blazium/items/transfer',
+    'chat.token': '/blazium/chat/token',
+    'auth.logout': '/blazium/logout'
+  };
+  function playBody(method, params) {
+    var body = isObj(params) ? clone(params) : {};
+    if (method === 'player.achievement') body.kind = 'achievement';
+    if (method === 'player.stat') body.kind = 'stat';
+    if (method === 'player.event') body.kind = 'event';
+    if (method === 'player.events') {
+      body.kind = 'events';
+      if (!str(body.request_id).trim()) body.request_id = newKey();
+    }
+    delete body.audience;
+    return body;
+  }
+  async function playPost(method, params) {
+    if (!win.fetch) return fail('NETWORK', 'fetch is not available', true);
+    var res;
+    try {
+      res = await win.fetch(PLAY_ROUTES[method], {
+        method: 'POST', credentials: 'same-origin', cache: 'no-store',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify(playBody(method, params))
+      });
+    } catch (e) { return fail('NETWORK', 'the request could not be sent', true); }
+    var parsed = (await readJSON(res)).json;
+    if (!res.ok) return tokenStatusFail(res.status, parsed);
+    if (!isObj(parsed)) return fail('SERVER_ERROR', 'the play origin sent an unexpected reply', true);
+    if (method === 'auth.logout') {
+      resetAuthCaches();
+      authState = { known: true, signed_in: false, guest: true, user_id: '' };
+      if (init && isObj(init.player)) {
+        init.player.signed_in = false;
+        delete init.player.uid;
+      }
+      emit('lobby.credentials_invalidated', {});
+      emit('auth.changed', { signed_in: false });
+    }
+    return ok(parsed);
+  }
+
+  var lobbyWS = null;
+  var lobbyEpoch = -1;
+  var lobbySeq = 1;
+  var lobbyHold = '';
+  function discordAppHost() {
+    var h = str(loc && loc.hostname).toLowerCase();
+    var m = /^(\d{17,20})\.discordsays\.com$/.exec(h);
+    return m ? h : '';
+  }
+  function apiBase() {
+    var h = discordAppHost();
+    if (h) return 'https://' + h + '/.proxy/blazium/api/api/v1';
+    return 'https://api.blazium.online/api/v1';
+  }
+  function lobbySocketURL() {
+    var h = discordAppHost();
+    if (h) return 'wss://' + h + '/.proxy/blazium/lobby/';
+    return 'wss://lobby.blazium.online/';
+  }
+  function closeLobby() {
+    lobbyHold = '';
+    if (lobbyWS) {
+      try { lobbyWS.close(); } catch (e) { /* ignore */ }
+      lobbyWS = null;
+    }
+  }
+  function lobbyEnvelope(op, payload, lobby) {
+    var id = String(lobbySeq++);
+    var layer = 'data';
+    if (op === 'game_action') layer = 'action';
+    else if (op === 'chat_lobby') layer = 'chat';
+    return { v: 1, id: id, ts: Date.now(), layer: layer, op: op, lobby: lobby || '', payload: payload || {} };
+  }
+  function unwrapData(parsed) {
+    if (isObj(parsed) && isObj(parsed.data)) return parsed.data;
+    return isObj(parsed) ? parsed : {};
+  }
+  async function lobbyAdmit(lobbyId) {
+    var t = await getToken('lobby');
+    if (t.guest) throw fail('AUTH_REQUIRED', 'sign in to use lobbies', false, { guest: true });
+    var uid = gameUid();
+    var path = lobbyId
+      ? apiBase() + '/private/lobbies/' + encodeURIComponent(uid) + '/join'
+      : apiBase() + '/private/lobbies';
+    var body = { game_uid: uid };
+    if (lobbyId) body.lobby_id = lobbyId;
+    var res;
+    try {
+      res = await timedFetch(path, {
+        method: 'POST', credentials: 'omit', mode: 'cors', cache: 'no-store',
+        headers: { Authorization: 'Bearer ' + t.token, 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify(body)
+      }, 10000);
+    } catch (e) { throw fail('NETWORK', 'the lobby could not be reached', true); }
+    var parsed = unwrapData((await readJSON(res)).json);
+    if (!res.ok || !parsed.ticket) throw fail('SERVER_ERROR', 'the lobby did not admit this player', true);
+    lobbyHold = str(parsed.lobby_id) || lobbyId || uid;
+    return str(parsed.ticket);
+  }
+  function openLobbySocket(ticket) {
+    return new Promise(function (resolve, reject) {
+      if (typeof win.WebSocket !== 'function') {
+        reject(fail('NETWORK', 'this page cannot open a lobby socket', true));
+        return;
+      }
+      var ws;
+      try { ws = new win.WebSocket(lobbySocketURL()); } catch (e) {
+        reject(fail('NETWORK', 'the lobby socket could not be opened', true));
+        return;
+      }
+      lobbyWS = ws;
+      lobbyEpoch = epoch;
+      var settled = false;
+      ws.onopen = function () {
+        try {
+          ws.send(JSON.stringify(lobbyEnvelope('auth', { ticket: ticket, user_id: authState.user_id || '', game_uid: gameUid() }, '')));
+        } catch (e) {
+          if (!settled) { settled = true; reject(fail('NETWORK', 'the lobby socket could not be opened', true)); }
+          return;
+        }
+        if (!settled) { settled = true; resolve(ws); }
+      };
+      ws.onmessage = function (ev) {
+        var msg = null;
+        try { msg = JSON.parse(str(ev && ev.data)); } catch (e) { msg = null; }
+        if (isObj(msg)) emit('lobby.message', msg);
+      };
+      ws.onerror = function () {
+        if (!settled) { settled = true; reject(fail('NETWORK', 'the lobby socket could not be opened', true)); }
+      };
+    });
+  }
+  async function ensureLobby(params) {
+    if (lobbyWS && lobbyWS.readyState === 1 && lobbyEpoch === epoch) return lobbyWS;
+    closeLobby();
+    var ticket = str(params && params.ticket);
+    if (!ticket) ticket = await lobbyAdmit(str(params && (params.lobby_id || params.lobby)));
+    else if (params && (params.lobby_id || params.lobby)) lobbyHold = str(params.lobby_id || params.lobby);
+    return openLobbySocket(ticket);
+  }
+  async function lobbyOp(op, payload, params) {
+    var ws;
+    try { ws = await ensureLobby(params); } catch (e) { return toFail(e); }
+    var lobby = str(params && (params.lobby || params.lobby_id)) || lobbyHold;
+    var env = lobbyEnvelope(op, payload, lobby);
+    try { ws.send(JSON.stringify(env)); } catch (e) { return fail('NETWORK', 'the lobby socket could not send', true); }
+    return ok({ request_id: env.id, lobby: lobby });
+  }
+
+  // ---------------------------------------------------------------- analytics queue, sessions and consent
+
+  var HEX32_RE = /^[0-9a-f]{32}$/;
+  var ISO_CURRENCY_RE = /^[A-Za-z]{3}$/;
+  var LAUNCH_EVENTS = { session_start: 1, session_end: 1, boot_ok: 1, first_input: 1, quit: 1, crash: 1 };
+  var HIGH_PRIORITY_EVENTS = { session_start: 1, session_end: 1, purchase: 1 };
+  var MED_PRIORITY_EVENTS = {
+    level_start: 1, level_complete: 1, level_fail: 1,
+    currency_earned: 1, currency_spent: 1,
+    item_acquired: 1, item_used: 1,
+    match_start: 1, match_end: 1,
+    tutorial_step: 1, ad_event: 1, error_event: 1
+  };
+  var ANALYTICS_MAX_EVENT_BYTES = 4096;
+  var ANALYTICS_MAX_EVENT_FIELDS = 32;
+  var ANALYTICS_MAX_BATCH_EVENTS = 100;
+  var ANALYTICS_MAX_REQUEST_BYTES = 256 * 1024;
+  var ANALYTICS_MAX_BEACON_BYTES = 64 * 1024;
+  var ANALYTICS_MAX_GLOBAL_FIELDS = 3;
+  var ANALYTICS_IDB_NAME = 'blazium_analytics_v1';
+
+  var analyticsCfg = {
+    app_id: '',
+    build_id: '',
+    app_version: '',
+    engine_version: '',
+    os_version: '',
+    config_version: '',
+    test_version: '',
+    endpoint: '',
+    require_consent: false,
+    debug_build: false,
+    editor: false,
+    editor_test: false,
+    flush_interval_ms: 30000,
+    flush_threshold: 50,
+    max_queue_events: 500,
+    max_queue_bytes: 1024 * 1024,
+    max_queue_age_ms: 7 * 24 * 60 * 60 * 1000,
+    session_timeout_ms: 30 * 60 * 1000
+  };
+
+  var analyticsActive = false;
+  var analyticsReadyPromise = null;
+  var analyticsDb = null;
+  var storageState = 'unknown'; // 'unknown' | 'available' | 'blocked'
+  var consentState = 'unknown'; // 'unknown' | 'granted' | 'denied'
+  var installId = '';
+  var sessionId = '';
+  var sessionActive = false;
+  var sessionStartedAt = 0;
+  var sessionVisibleSince = 0;
+  var sessionVisibleMs = 0;
+  var sessionHiddenAt = 0;
+  var totalPlaytimeSeconds = 0;
+  var sessionCount = 0;
+  var levelAttempts = {};
+  var globalFields = {};
+  var playerGroup = '';
+  var currentScreen = '';
+  var memQueue = [];
+  var memQueueBytes = 0;
+  var flushTimer = null;
+  var flushInflight = null;
+  var unloadInflightIds = {};
+  var retryFailures = 0;
+  var nextRetryAt = 0;
+
+  function byteLen(text) {
+    var s = str(text);
+    try { if (win.TextEncoder) return new win.TextEncoder().encode(s).length; } catch (e) { /* fall through */ }
+    var n = 0;
+    for (var i = 0; i < s.length; i++) {
+      var code = s.charCodeAt(i);
+      if (code < 0x80) n += 1;
+      else if (code < 0x800) n += 2;
+      else if (code >= 0xd800 && code <= 0xdbff && i + 1 < s.length) { n += 4; i++; }
+      else n += 3;
+    }
+    return n;
+  }
+  function isHex32(v) { return HEX32_RE.test(str(v)); }
+  function distinctHex32(a, b) {
+    for (var i = 0; i < 8; i++) {
+      var k = newKey();
+      if (k !== a && k !== b && isHex32(k)) return k;
+    }
+    return newKey();
+  }
+  function clampInt(v, lo, hi) {
+    var n = Math.floor(Number(v));
+    if (!isFinite(n)) return lo;
+    if (n < lo) return lo;
+    if (n > hi) return hi;
+    return n;
+  }
+  function sanitizeValue(v, depth) {
+    if (v === null || v === undefined) return undefined;
+    if (typeof v === 'string') return v.replace(/\u0000/g, '');
+    if (typeof v === 'number') return isFinite(v) ? v : undefined;
+    if (typeof v === 'boolean') return v;
+    if (depth >= 2) return str(v).replace(/\u0000/g, '');
+    if (Array.isArray(v)) {
+      var arr = [];
+      for (var i = 0; i < v.length && arr.length < 32; i++) {
+        var item = sanitizeValue(v[i], depth + 1);
+        if (item !== undefined) arr.push(item);
+      }
+      return arr;
+    }
+    if (isObj(v)) {
+      var obj = {};
+      var keys = Object.keys(v);
+      for (var j = 0; j < keys.length; j++) {
+        var key = keys[j].replace(/\u0000/g, '');
+        if (!key) continue;
+        var val = sanitizeValue(v[key], depth + 1);
+        if (val !== undefined) obj[key] = val;
+      }
+      return obj;
+    }
+    return undefined;
+  }
+  function eventPriority(name) {
+    if (has(HIGH_PRIORITY_EVENTS, name)) return 3;
+    if (has(MED_PRIORITY_EVENTS, name)) return 2;
+    return 1;
+  }
+  function analyticsAppId() {
+    return str(analyticsCfg.app_id).trim() || gameUid() || meta('blazium-app-id');
+  }
+  function analyticsBuildId() {
+    return str(analyticsCfg.build_id).trim() || meta('blazium-build-id') ||
+      str(init && init.game && (init.game.build_id || init.game.build_uid)).trim();
+  }
+  function analyticsEndpoint() {
+    var ep = str(analyticsCfg.endpoint).trim();
+    if (ep) return ep;
+    return apiBase() + '/public/events';
+  }
+  function syncSessionMeta(sid) {
+    if (!sid || !doc) return;
+    try {
+      var el = doc.querySelector ? doc.querySelector('meta[name="blazium-session-id"]') : null;
+      if (el) {
+        if (el.setAttribute) el.setAttribute('content', sid);
+        else el.content = sid;
+      }
+    } catch (e) { /* ignore */ }
+  }
+  function readSessionMeta() {
+    var m = meta('blazium-session-id');
+    return isHex32(m) ? m : '';
+  }
+  function ensureSessionId() {
+    if (isHex32(sessionId)) return sessionId;
+    var fromMeta = readSessionMeta();
+    if (fromMeta && fromMeta !== installId) {
+      sessionId = fromMeta;
+      return sessionId;
+    }
+    sessionId = distinctHex32(installId, '');
+    syncSessionMeta(sessionId);
+    return sessionId;
+  }
+  function getAnalyticsSessionId() {
+    if (isHex32(sessionId)) return sessionId;
+    return readSessionMeta();
+  }
+  function analyticsMetaKey(suffix) {
+    return (analyticsAppId() || 'default') + ':' + suffix;
+  }
+  function isOpaqueOrigin() {
+    try {
+      if (loc && str(loc.origin) === 'null') return true;
+      if (loc && str(loc.protocol) === 'about:') return true;
+    } catch (e) { return true; }
+    return false;
+  }
+  function openAnalyticsDb() {
+    if (storageState === 'blocked') return Promise.resolve(null);
+    if (analyticsDb) return Promise.resolve(analyticsDb);
+    if (isOpaqueOrigin()) { storageState = 'blocked'; return Promise.resolve(null); }
+    var idb = null;
+    try { idb = win.indexedDB; } catch (e) { storageState = 'blocked'; return Promise.resolve(null); }
+    if (!idb || typeof idb.open !== 'function') {
+      storageState = 'blocked';
+      return Promise.resolve(null);
+    }
+    return new Promise(function (resolve) {
+      var settled = false;
+      function done(db) {
+        if (settled) return;
+        settled = true;
+        if (db) {
+          analyticsDb = db;
+          storageState = 'available';
+        } else {
+          storageState = 'blocked';
+        }
+        resolve(db);
+      }
+      try {
+        var req = idb.open(ANALYTICS_IDB_NAME, 1);
+        req.onupgradeneeded = function (ev) {
+          try {
+            var db = (ev && ev.target && ev.target.result) || req.result;
+            if (db && db.objectStoreNames) {
+              if (!db.objectStoreNames.contains('queue')) db.createObjectStore('queue', { keyPath: 'event_id' });
+              if (!db.objectStoreNames.contains('meta')) db.createObjectStore('meta', { keyPath: 'key' });
+            }
+          } catch (e) { /* ignore */ }
+        };
+        req.onsuccess = function () { done(req.result || null); };
+        req.onerror = function () { done(null); };
+        req.onblocked = function () { done(null); };
+      } catch (e) {
+        done(null);
+      }
+    });
+  }
+  function idbPut(storeName, record) {
+    if (storageState !== 'available' || !analyticsDb) return Promise.resolve(false);
+    return new Promise(function (resolve) {
+      try {
+        var tx = analyticsDb.transaction(storeName, 'readwrite');
+        var store = tx.objectStore(storeName);
+        var req = store.put(record);
+        req.onsuccess = function () { resolve(true); };
+        req.onerror = function () { resolve(false); };
+      } catch (e) { resolve(false); }
+    });
+  }
+  function idbDelete(storeName, key) {
+    if (storageState !== 'available' || !analyticsDb) return Promise.resolve(false);
+    return new Promise(function (resolve) {
+      try {
+        var tx = analyticsDb.transaction(storeName, 'readwrite');
+        var store = tx.objectStore(storeName);
+        var req = store.delete(key);
+        req.onsuccess = function () { resolve(true); };
+        req.onerror = function () { resolve(false); };
+      } catch (e) { resolve(false); }
+    });
+  }
+  function idbClear(storeName) {
+    if (storageState !== 'available' || !analyticsDb) return Promise.resolve(false);
+    return new Promise(function (resolve) {
+      try {
+        var tx = analyticsDb.transaction(storeName, 'readwrite');
+        var store = tx.objectStore(storeName);
+        var req = store.clear();
+        req.onsuccess = function () { resolve(true); };
+        req.onerror = function () { resolve(false); };
+      } catch (e) { resolve(false); }
+    });
+  }
+  function idbGetAll(storeName) {
+    if (storageState !== 'available' || !analyticsDb) return Promise.resolve([]);
+    return new Promise(function (resolve) {
+      try {
+        var tx = analyticsDb.transaction(storeName, 'readonly');
+        var store = tx.objectStore(storeName);
+        var req = store.getAll();
+        req.onsuccess = function () { resolve(Array.isArray(req.result) ? req.result : []); };
+        req.onerror = function () { resolve([]); };
+      } catch (e) { resolve([]); }
+    });
+  }
+  function idbGet(storeName, key) {
+    if (storageState !== 'available' || !analyticsDb) return Promise.resolve(null);
+    return new Promise(function (resolve) {
+      try {
+        var tx = analyticsDb.transaction(storeName, 'readonly');
+        var store = tx.objectStore(storeName);
+        var req = store.get(key);
+        req.onsuccess = function () { resolve(req.result || null); };
+        req.onerror = function () { resolve(null); };
+      } catch (e) { resolve(null); }
+    });
+  }
+  function saveMeta(suffix, value) {
+    if (storageState !== 'available' || !analyticsDb) return Promise.resolve(false);
+    return idbPut('meta', { key: analyticsMetaKey(suffix), value: value });
+  }
+  function deleteMeta(suffix) {
+    if (storageState !== 'available' || !analyticsDb) return Promise.resolve(false);
+    return idbDelete('meta', analyticsMetaKey(suffix));
+  }
+  function loadMeta(suffix) {
+    if (storageState !== 'available' || !analyticsDb) return Promise.resolve(null);
+    return idbGet('meta', analyticsMetaKey(suffix)).then(function (row) { return row ? row.value : null; });
+  }
+
+  function consentAllowsTracking() {
+    if (consentState === 'denied') return false;
+    if (analyticsCfg.require_consent && consentState !== 'granted') return false;
+    return true;
+  }
+  function canPersistInstallId() {
+    if (storageState !== 'available') return false;
+    if (consentState === 'denied') return false;
+    if (analyticsCfg.require_consent && consentState !== 'granted') return false;
+    return true;
+  }
+  function ensureInstallId() {
+    if (!canPersistInstallId()) return '';
+    if (isHex32(installId)) return installId;
+    installId = distinctHex32(sessionId, '');
+    saveMeta('install_id', installId).then(noop, noop);
+    return installId;
+  }
+  function startFlushTimer() {
+    if (flushTimer !== null || !consentAllowsTracking() || storageState === 'blocked') return;
+    var interval = clampInt(analyticsCfg.flush_interval_ms, 1000, 3600000);
+    flushTimer = win.setInterval(function () {
+      if (memQueue.length > 0 && consentAllowsTracking()) flushAnalytics({ force: false }).then(noop, noop);
+    }, interval);
+  }
+  function stopFlushTimer() {
+    if (flushTimer !== null) {
+      win.clearInterval(flushTimer);
+      flushTimer = null;
+    }
+  }
+  function pruneExpiredQueue() {
+    var cutoff = Date.now() - Math.max(1000, analyticsCfg.max_queue_age_ms);
+    var kept = [];
+    var bytes = 0;
+    for (var i = 0; i < memQueue.length; i++) {
+      var item = memQueue[i];
+      if (item.queued_at < cutoff) {
+        idbDelete('queue', item.event_id).then(noop, noop);
+        continue;
+      }
+      kept.push(item);
+      bytes += item.bytes;
+    }
+    memQueue = kept;
+    memQueueBytes = bytes;
+  }
+  function enforceQueueBounds() {
+    pruneExpiredQueue();
+    var maxEvents = Math.max(1, analyticsCfg.max_queue_events);
+    var maxBytes = Math.max(4096, analyticsCfg.max_queue_bytes);
+    while (memQueue.length > maxEvents || memQueueBytes > maxBytes) {
+      var dropIdx = -1;
+      for (var prio = 1; prio <= 3 && dropIdx < 0; prio++) {
+        for (var i = 0; i < memQueue.length; i++) {
+          if (memQueue[i].priority === prio) { dropIdx = i; break; }
+        }
+      }
+      if (dropIdx < 0) dropIdx = 0;
+      var removed = memQueue.splice(dropIdx, 1)[0];
+      if (!removed) break;
+      memQueueBytes = Math.max(0, memQueueBytes - removed.bytes);
+      idbDelete('queue', removed.event_id).then(noop, noop);
+    }
+  }
+  function removeQueueIds(ids) {
+    if (!ids || !ids.length) return;
+    var drop = {};
+    for (var i = 0; i < ids.length; i++) {
+      drop[ids[i]] = 1;
+      idbDelete('queue', ids[i]).then(noop, noop);
+    }
+    var kept = [];
+    var bytes = 0;
+    for (var j = 0; j < memQueue.length; j++) {
+      if (drop[memQueue[j].event_id]) continue;
+      kept.push(memQueue[j]);
+      bytes += memQueue[j].bytes;
+    }
+    memQueue = kept;
+    memQueueBytes = bytes;
+  }
+  function persistSessionMeta(ended) {
+    if (storageState !== 'available' || !analyticsDb || !sessionId) return;
+    var now = Date.now();
+    var vis = sessionVisibleMs + (sessionVisibleSince > 0 ? Math.max(0, now - sessionVisibleSince) : 0);
+    saveMeta('active_session', {
+      session_id: sessionId,
+      started_at_ms: sessionStartedAt || now,
+      last_active_ms: now,
+      visible_ms: vis,
+      ended: !!ended
+    }).then(noop, noop);
+  }
+  function ensureAnalyticsReady() {
+    analyticsActive = true;
+    if (meta('blazium-require-consent') === '1' && !analyticsCfg._consentConfigured) {
+      analyticsCfg.require_consent = true;
+    }
+    if (analyticsReadyPromise) return analyticsReadyPromise;
+    analyticsReadyPromise = (async function () {
+      var db = await openAnalyticsDb();
+      if (!db) {
+        storageState = 'blocked';
+        installId = '';
+        ensureSessionId();
+        return;
+      }
+      var savedConsent = await loadMeta('consent');
+      if (savedConsent === 'granted' || savedConsent === 'denied') {
+        if (consentState === 'unknown') consentState = savedConsent;
+      }
+      var savedId = await loadMeta('install_id');
+      if (isHex32(savedId) && canPersistInstallId()) {
+        installId = savedId;
+      } else if (consentState === 'denied') {
+        installId = '';
+      }
+      var savedAttempts = await loadMeta('attempts');
+      if (isObj(savedAttempts)) levelAttempts = Object.assign({}, savedAttempts, levelAttempts);
+      var savedPlaytime = await loadMeta('total_playtime_seconds');
+      if (typeof savedPlaytime === 'number' && isFinite(savedPlaytime) && savedPlaytime >= 0) {
+        totalPlaytimeSeconds = Math.max(totalPlaytimeSeconds, savedPlaytime);
+      }
+      var savedCount = await loadMeta('session_count');
+      if (typeof savedCount === 'number' && isFinite(savedCount) && savedCount >= 0) {
+        sessionCount = Math.max(sessionCount, savedCount);
+      }
+      ensureSessionId();
+      if (consentState === 'denied') {
+        await idbClear('queue');
+        memQueue = [];
+        memQueueBytes = 0;
+        return;
+      }
+      var rows = await idbGetAll('queue');
+      var existing = {};
+      for (var i = 0; i < memQueue.length; i++) existing[memQueue[i].event_id] = 1;
+      rows.sort(function (a, b) { return (a.queued_at || 0) - (b.queued_at || 0); });
+      var prefix = [];
+      for (var j = 0; j < rows.length; j++) {
+        var r = rows[j];
+        if (!r || !r.event_id || !isObj(r.payload) || existing[r.event_id]) continue;
+        if (r.app_id && analyticsAppId() && r.app_id !== analyticsAppId()) continue;
+        prefix.push({
+          event_id: r.event_id,
+          app_id: r.app_id || analyticsAppId(),
+          queued_at: r.queued_at || Date.now(),
+          bytes: r.bytes || byteLen(JSON.stringify(r.payload)),
+          priority: r.priority || eventPriority(str(r.payload.event)),
+          payload: r.payload
+        });
+      }
+      if (prefix.length) {
+        memQueue = prefix.concat(memQueue);
+        memQueueBytes = 0;
+        for (var k = 0; k < memQueue.length; k++) memQueueBytes += memQueue[k].bytes;
+      }
+      // Recover an unclosed previous session on the next start (#754).
+      var prev = await loadMeta('active_session');
+      if (isObj(prev) && !prev.ended && isHex32(prev.session_id) && prev.session_id !== sessionId && consentAllowsTracking()) {
+        var lastMs = typeof prev.last_active_ms === 'number' && isFinite(prev.last_active_ms) ? prev.last_active_ms : Date.now();
+        var minTs = Date.now() - 6 * 24 * 60 * 60 * 1000;
+        var ct = Math.floor(Math.max(minTs, Math.min(Date.now(), lastMs)) / 1000);
+        var prevSecs = clampInt(Math.round((prev.visible_ms || Math.max(0, lastMs - (prev.started_at_ms || lastMs))) / 1000), 0, 86400);
+        enqueueRecord(buildEventRecord('session_end', { seconds: prevSecs }, { session_id: prev.session_id, client_time: ct }));
+        await saveMeta('active_session', Object.assign({}, prev, { ended: true }));
+      }
+      enforceQueueBounds();
+      startFlushTimer();
+    })();
+    return analyticsReadyPromise;
+  }
+
+  function buildEventRecord(name, fields, overrides) {
+    overrides = isObj(overrides) ? overrides : {};
+    var sid = isHex32(overrides.session_id) ? overrides.session_id : ensureSessionId();
+    var iid = canPersistInstallId() ? ensureInstallId() : '';
+    var anon = !iid || overrides.anonymous === true;
+    var eid = distinctHex32(iid, sid);
+    var ct = typeof overrides.client_time === 'number' && isFinite(overrides.client_time)
+      ? Math.floor(overrides.client_time)
+      : Math.floor(serverNow() / 1000);
+    var ev = {
+      event: name,
+      event_id: eid,
+      session_id: sid,
+      client_time: ct,
+      anonymous: anon
+    };
+    if (!anon && iid) ev.install_id = iid;
+
+    var isLaunch = has(LAUNCH_EVENTS, name);
+    if (!isLaunch) {
+      ev.platform = 'web';
+      ev.sdk_version = 'blazium-web/' + VERSION;
+      var lang = str(nav && nav.language).trim().slice(0, 32);
+      if (lang) ev.language = lang;
+      if (analyticsCfg.app_version) ev.app_version = str(analyticsCfg.app_version).slice(0, 64);
+      if (analyticsCfg.engine_version) ev.engine_version = str(analyticsCfg.engine_version).slice(0, 64);
+      if (analyticsCfg.os_version) ev.os_version = str(analyticsCfg.os_version).slice(0, 64);
+      if (analyticsCfg.config_version) ev.config_version = str(analyticsCfg.config_version).slice(0, 64);
+      var tv = playerGroup || analyticsCfg.test_version;
+      if (tv) ev.test_version = str(tv).slice(0, 64);
+      if (currentScreen && !has(fields, 'screen')) ev.screen = currentScreen;
+      // Merge up to 3 global custom fields without overwriting event fields.
+      var gKeys = Object.keys(globalFields);
+      for (var gi = 0; gi < gKeys.length && gi < ANALYTICS_MAX_GLOBAL_FIELDS; gi++) {
+        var gk = gKeys[gi];
+        if (!has(ev, gk) && !has(fields, gk)) {
+          var gv = sanitizeValue(globalFields[gk], 1);
+          if (gv !== undefined) ev[gk] = gv;
+        }
+      }
+    }
+    var fKeys = Object.keys(fields || {});
+    for (var fi = 0; fi < fKeys.length; fi++) {
+      var fk = fKeys[fi].replace(/\u0000/g, '');
+      if (!fk || fk === 'event' || fk === 'event_id' || fk === 'install_id' || fk === 'device_uid' || fk === 'anonymous') continue;
+      if (Object.keys(ev).length >= ANALYTICS_MAX_EVENT_FIELDS && !has(ev, fk)) break;
+      var fv = sanitizeValue(fields[fKeys[fi]], 1);
+      if (fv !== undefined) ev[fk] = fv;
+    }
+    var raw = JSON.stringify(ev);
+    var sz = byteLen(raw);
+    if (sz > ANALYTICS_MAX_EVENT_BYTES) {
+      return null;
+    }
+    return {
+      event_id: eid,
+      app_id: analyticsAppId(),
+      queued_at: Date.now(),
+      bytes: sz,
+      priority: eventPriority(name),
+      payload: ev
+    };
+  }
+
+  function buildBatchEnvelope(records, maxBytes) {
+    var out = [];
+    var ids = [];
+    var base = { partial: true, events: [] };
+    if (analyticsCfg.editor) base.editor = true;
+    if (analyticsCfg.debug_build) base.debug_build = true;
+    if (analyticsCfg.editor_test) base.editor_test = true;
+    var baseBytes = byteLen(JSON.stringify(base));
+    var used = baseBytes;
+    for (var i = 0; i < records.length && out.length < ANALYTICS_MAX_BATCH_EVENTS; i++) {
+      var r = records[i];
+      var extra = r.bytes + (out.length > 0 ? 1 : 0);
+      if (out.length > 0 && used + extra > maxBytes) break;
+      if (out.length === 0 && used + extra > maxBytes) break;
+      out.push(r.payload);
+      ids.push(r.event_id);
+      used += extra;
+    }
+    base.events = out;
+    var body = JSON.stringify(base);
+    while (out.length > 1 && byteLen(body) > maxBytes) {
+      out.pop();
+      ids.pop();
+      base.events = out;
+      body = JSON.stringify(base);
+    }
+    if (out.length === 0 || byteLen(body) > maxBytes) return null;
+    return { body: body, ids: ids, count: out.length };
+  }
+
+  function sendDirectNoQueue(record) {
+    var appId = analyticsAppId();
+    var buildId = analyticsBuildId();
+    if (!appId || !buildId || !win.fetch) {
+      return Promise.resolve({ sent: 0, accepted: 0, rejected: 0, queued: 0, storage_blocked: true });
+    }
+    var batch = buildBatchEnvelope([record], ANALYTICS_MAX_BEACON_BYTES);
+    if (!batch) return Promise.resolve({ sent: 0, accepted: 0, rejected: 1, queued: 0, storage_blocked: true });
+    var headers = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      'X-App-Id': appId,
+      'X-Build-Id': buildId
+    };
+    return win.fetch(analyticsEndpoint(), {
+      method: 'POST',
+      credentials: 'omit',
+      mode: 'cors',
+      cache: 'no-store',
+      keepalive: true,
+      headers: headers,
+      body: batch.body
+    }).then(function (res) {
+      return { sent: res && res.ok ? 1 : 0, accepted: res && res.ok ? 1 : 0, rejected: 0, queued: 0, storage_blocked: true };
+    }, function () {
+      return { sent: 0, accepted: 0, rejected: 0, queued: 0, storage_blocked: true };
+    });
+  }
+
+  function enqueueRecord(record) {
+    if (!record) return fail('BAD_REQUEST', 'event is larger than 4 KiB');
+    if (!consentAllowsTracking()) {
+      return ok({ queued: false, reason: consentState === 'denied' ? 'consent_denied' : 'consent_pending' });
+    }
+    if (storageState === 'blocked') {
+      sendDirectNoQueue(record).then(noop, noop);
+      return ok({ event_id: record.event_id, session_id: record.payload.session_id, queued: false, direct: true, anonymous: true });
+    }
+    memQueue.push(record);
+    memQueueBytes += record.bytes;
+    enforceQueueBounds();
+    if (storageState === 'available') {
+      idbPut('queue', record).then(noop, noop);
+    }
+    startFlushTimer();
+    if (memQueue.length >= Math.max(1, analyticsCfg.flush_threshold)) {
+      flushAnalytics({ force: false }).then(noop, noop);
+    }
+    return ok({ event_id: record.event_id, session_id: record.payload.session_id, queued: true, queue_size: memQueue.length });
+  }
+
+  function parseRetryAfterMs(res) {
+    var ra = headerOf(res, 'retry-after').trim();
+    if (!ra) return 0;
+    var secs = Number(ra);
+    if (isFinite(secs) && secs > 0) return Math.min(300000, Math.round(secs * 1000));
+    var ts = Date.parse(ra);
+    if (!isNaN(ts)) return Math.max(0, Math.min(300000, ts - Date.now()));
+    return 0;
+  }
+
+  function flushUnloadSync() {
+    if (!analyticsActive || !consentAllowsTracking() || memQueue.length === 0) return false;
+    var appId = analyticsAppId();
+    var buildId = analyticsBuildId();
+    if (!appId || !buildId) return false;
+    pruneExpiredQueue();
+    var pending = memQueue.filter(function (r) { return !unloadInflightIds[r.event_id]; });
+    if (pending.length === 0) return false;
+    var batch = buildBatchEnvelope(pending, ANALYTICS_MAX_BEACON_BYTES);
+    if (!batch) return false;
+    var url = analyticsEndpoint();
+    var headers = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      'X-App-Id': appId,
+      'X-Build-Id': buildId
+    };
+    if (win.fetch) {
+      try {
+        var sentIds = batch.ids.slice();
+        sentIds.forEach(function (id) { unloadInflightIds[id] = 1; });
+        var p = win.fetch(url, {
+          method: 'POST',
+          credentials: 'omit',
+          mode: 'cors',
+          cache: 'no-store',
+          keepalive: true,
+          headers: headers,
+          body: batch.body
+        });
+        if (p && p.then) {
+          p.then(function (res) {
+            sentIds.forEach(function (id) { delete unloadInflightIds[id]; });
+            if (res && res.ok) removeQueueIds(sentIds);
+          }, function () {
+            sentIds.forEach(function (id) { delete unloadInflightIds[id]; });
+          });
+        }
+        return true;
+      } catch (e) {
+        batch.ids.forEach(function (id) { delete unloadInflightIds[id]; });
+      }
+    }
+    if (nav && typeof nav.sendBeacon === 'function') {
+      try {
+        var blob = typeof win.Blob === 'function' ? new win.Blob([batch.body], { type: 'application/json' }) : batch.body;
+        if (nav.sendBeacon(url, blob)) {
+          removeQueueIds(batch.ids);
+          return true;
+        }
+      } catch (e) { /* ignore */ }
+    }
+    return false;
+  }
+
+  async function flushAnalytics(opts) {
+    opts = isObj(opts) ? opts : {};
+    if (storageState === 'unknown') await ensureAnalyticsReady();
+    else analyticsActive = true;
+    if (!consentAllowsTracking()) return ok({ sent: 0, accepted: 0, rejected: 0, queued: 0 });
+    if (opts.keepalive) {
+      var dispatched = flushUnloadSync();
+      return ok({ sent: dispatched ? Math.min(memQueue.length, ANALYTICS_MAX_BATCH_EVENTS) : 0, keepalive: true, queued: memQueue.length });
+    }
+    if (flushInflight) return flushInflight;
+    var p = (async function () {
+      pruneExpiredQueue();
+      if (memQueue.length === 0) return ok({ sent: 0, accepted: 0, rejected: 0, queued: 0 });
+      if (!opts.force && Date.now() < nextRetryAt) {
+        return ok({ sent: 0, accepted: 0, rejected: 0, queued: memQueue.length, backoff: true });
+      }
+      var appId = analyticsAppId();
+      var buildId = analyticsBuildId();
+      if (!appId || !buildId) {
+        return fail('BAD_REQUEST', 'app_id and build_id are required to send analytics');
+      }
+      if (!win.fetch) return fail('NETWORK', 'fetch is not available', true);
+      var totalSent = 0;
+      var totalAccepted = 0;
+      var totalRejected = 0;
+      var maxRounds = 10;
+      for (var round = 0; round < maxRounds && memQueue.length > 0; round++) {
+        var batch = buildBatchEnvelope(memQueue, ANALYTICS_MAX_REQUEST_BYTES);
+        if (!batch) break;
+        var res;
+        try {
+          res = await timedFetch(analyticsEndpoint(), {
+            method: 'POST',
+            credentials: 'omit',
+            mode: 'cors',
+            cache: 'no-store',
+            headers: {
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+              'X-App-Id': appId,
+              'X-Build-Id': buildId
+            },
+            body: batch.body
+          }, REQUEST_TIMEOUT);
+        } catch (e) {
+          retryFailures++;
+          nextRetryAt = Date.now() + Math.min(60000, 1000 * Math.pow(2, Math.min(6, retryFailures - 1)));
+          return fail('NETWORK', 'analytics could not be delivered', true, { queued: memQueue.length });
+        }
+        noteDate(res);
+        var parsed = (await readJSON(res)).json;
+        if (res.status >= 200 && res.status < 300) {
+          retryFailures = 0;
+          nextRetryAt = 0;
+          removeQueueIds(batch.ids);
+          totalSent += batch.count;
+          var rejLen = isObj(parsed) && Array.isArray(parsed.rejected) ? parsed.rejected.length : 0;
+          var acc = isObj(parsed) && typeof parsed.count === 'number' ? parsed.count : Math.max(0, batch.count - rejLen);
+          totalAccepted += acc;
+          totalRejected += rejLen;
+          continue;
+        }
+        if (res.status === 429 || res.status >= 500) {
+          retryFailures++;
+          var ra = parseRetryAfterMs(res);
+          var wait = ra > 0 ? ra : Math.min(60000, 1000 * Math.pow(2, Math.min(6, retryFailures - 1)));
+          nextRetryAt = Date.now() + wait;
+          return fail(res.status === 429 ? 'RATE_LIMITED' : 'SERVER_ERROR', 'analytics delivery will retry later', true, { status: res.status, retry_after_ms: wait, queued: memQueue.length });
+        }
+        // 4xx client error: drop only the explicitly refused rows when partial rejection is returned.
+        if (isObj(parsed) && Array.isArray(parsed.rejected) && parsed.rejected.length > 0) {
+          var dropIds = [];
+          for (var ri = 0; ri < parsed.rejected.length; ri++) {
+            var idx = parsed.rejected[ri] && parsed.rejected[ri].index;
+            if (typeof idx === 'number' && idx >= 0 && idx < batch.ids.length) dropIds.push(batch.ids[idx]);
+          }
+          if (dropIds.length > 0) {
+            removeQueueIds(dropIds);
+            totalRejected += dropIds.length;
+            continue;
+          }
+        }
+        if (res.status === 400 || res.status === 413) {
+          removeQueueIds(batch.ids);
+          totalRejected += batch.count;
+          return fail('BAD_REQUEST', 'analytics batch was refused', false, { status: res.status, queued: memQueue.length });
+        }
+        return fail('AUTH_REQUIRED', 'analytics app_id or build_id was refused', false, { status: res.status, queued: memQueue.length });
+      }
+      return ok({ sent: totalSent, accepted: totalAccepted, rejected: totalRejected, queued: memQueue.length });
+    })();
+    flushInflight = p;
+    try { return await p; } finally { if (flushInflight === p) flushInflight = null; }
+  }
+
+  function startAnalyticsSession(params) {
+    params = isObj(params) ? params : {};
+    var now = Date.now();
+    if (isHex32(params.session_id) && params.session_id !== installId) {
+      sessionId = params.session_id;
+      syncSessionMeta(sessionId);
+    } else if (sessionActive && params.force !== true) {
+      return ok({ session_id: ensureSessionId(), already_active: true });
+    } else if (params.force === true || !isHex32(sessionId)) {
+      if (params.force === true) {
+        sessionId = distinctHex32(installId, sessionId);
+        syncSessionMeta(sessionId);
+      } else {
+        ensureSessionId();
+      }
+    }
+    sessionActive = true;
+    sessionStartedAt = now;
+    var hidden = !!(doc && (doc.hidden === true || doc.visibilityState === 'hidden'));
+    sessionVisibleSince = hidden ? 0 : now;
+    sessionVisibleMs = 0;
+    sessionHiddenAt = hidden ? now : 0;
+    sessionCount++;
+    if (storageState === 'available') {
+      saveMeta('session_count', sessionCount).then(noop, noop);
+      persistSessionMeta(false);
+    }
+    var rec = buildEventRecord('session_start', {});
+    var r = enqueueRecord(rec);
+    if (!r.ok) return r;
+    return ok(Object.assign({}, r.data, { session_id: sessionId, session_count: sessionCount }));
+  }
+
+  function endAnalyticsSession(params) {
+    params = isObj(params) ? params : {};
+    var now = Date.now();
+    if (sessionVisibleSince > 0) {
+      sessionVisibleMs += Math.max(0, now - sessionVisibleSince);
+      sessionVisibleSince = 0;
+    }
+    var secs = params.seconds !== undefined
+      ? clampInt(params.seconds, 0, 86400)
+      : clampInt(Math.round(sessionVisibleMs / 1000), 0, 86400);
+    var sid = ensureSessionId();
+    var ct = typeof params.client_time === 'number' && isFinite(params.client_time) ? Math.floor(params.client_time) : undefined;
+    sessionActive = false;
+    totalPlaytimeSeconds += secs;
+    if (storageState === 'available') {
+      saveMeta('total_playtime_seconds', totalPlaytimeSeconds).then(noop, noop);
+      persistSessionMeta(true);
+    }
+    var rec = buildEventRecord('session_end', { seconds: secs }, ct !== undefined ? { session_id: sid, client_time: ct } : { session_id: sid });
+    var r = enqueueRecord(rec);
+    if (!r.ok) return r;
+    return ok(Object.assign({}, r.data, { session_id: sid, seconds: secs, total_playtime_seconds: totalPlaytimeSeconds }));
+  }
+
+  function onAnalyticsVisibility(visible, isPagehide) {
+    if (!analyticsActive) return;
+    var now = Date.now();
+    if (!visible) {
+      if (sessionActive && sessionVisibleSince > 0) {
+        sessionVisibleMs += Math.max(0, now - sessionVisibleSince);
+        sessionVisibleSince = 0;
+      }
+      if (!sessionHiddenAt) sessionHiddenAt = now;
+      if (isPagehide && sessionActive) {
+        endAnalyticsSession({ seconds: clampInt(Math.round(sessionVisibleMs / 1000), 0, 86400) });
+      } else if (sessionActive) {
+        persistSessionMeta(false);
+      }
+      flushUnloadSync();
+      return;
+    }
+    if (sessionHiddenAt > 0 && (now - sessionHiddenAt) >= analyticsCfg.session_timeout_ms) {
+      var pauseAt = sessionHiddenAt;
+      sessionHiddenAt = 0;
+      if (sessionActive) {
+        endAnalyticsSession({ seconds: clampInt(Math.round(sessionVisibleMs / 1000), 0, 86400), client_time: Math.floor(pauseAt / 1000) });
+      }
+      startAnalyticsSession({ force: true });
+      return;
+    }
+    sessionHiddenAt = 0;
+    if (sessionActive) sessionVisibleSince = now;
+  }
+
+  function pickFields(src, allowed) {
+    var out = {};
+    for (var i = 0; i < allowed.length; i++) {
+      var k = allowed[i];
+      if (has(src, k) && src[k] !== undefined && src[k] !== null) out[k] = src[k];
+    }
+    return out;
+  }
+
+  async function analyticsDispatch(action, params) {
+    params = isObj(params) ? params : {};
+    if (action === 'configure') {
+      if (typeof params.app_id === 'string') analyticsCfg.app_id = params.app_id.trim();
+      if (typeof params.build_id === 'string') analyticsCfg.build_id = params.build_id.trim();
+      if (typeof params.app_version === 'string') analyticsCfg.app_version = params.app_version.trim();
+      if (typeof params.engine_version === 'string') analyticsCfg.engine_version = params.engine_version.trim();
+      if (typeof params.os_version === 'string') analyticsCfg.os_version = params.os_version.trim();
+      if (typeof params.config_version === 'string') analyticsCfg.config_version = params.config_version.trim();
+      if (typeof params.test_version === 'string') analyticsCfg.test_version = params.test_version.trim();
+      if (typeof params.endpoint === 'string') analyticsCfg.endpoint = params.endpoint.trim();
+      if (typeof params.require_consent === 'boolean') {
+        analyticsCfg.require_consent = params.require_consent;
+        analyticsCfg._consentConfigured = true;
+      }
+      if (typeof params.debug_build === 'boolean') analyticsCfg.debug_build = params.debug_build;
+      if (typeof params.editor === 'boolean') analyticsCfg.editor = params.editor;
+      if (typeof params.editor_test === 'boolean') analyticsCfg.editor_test = params.editor_test;
+      if (typeof params.flush_interval_ms === 'number' && isFinite(params.flush_interval_ms)) {
+        analyticsCfg.flush_interval_ms = clampInt(params.flush_interval_ms, 1000, 3600000);
+      }
+      if (typeof params.flush_threshold === 'number' && isFinite(params.flush_threshold)) {
+        analyticsCfg.flush_threshold = clampInt(params.flush_threshold, 1, 100);
+      }
+      if (typeof params.max_queue_events === 'number' && isFinite(params.max_queue_events)) {
+        analyticsCfg.max_queue_events = clampInt(params.max_queue_events, 1, 10000);
+      }
+      if (typeof params.max_queue_bytes === 'number' && isFinite(params.max_queue_bytes)) {
+        analyticsCfg.max_queue_bytes = clampInt(params.max_queue_bytes, 4096, 5 * 1024 * 1024);
+      }
+      if (typeof params.max_queue_age_ms === 'number' && isFinite(params.max_queue_age_ms)) {
+        analyticsCfg.max_queue_age_ms = clampInt(params.max_queue_age_ms, 1000, 30 * 24 * 60 * 60 * 1000);
+      }
+      if (typeof params.session_timeout_ms === 'number' && isFinite(params.session_timeout_ms)) {
+        analyticsCfg.session_timeout_ms = clampInt(params.session_timeout_ms, 1000, 24 * 60 * 60 * 1000);
+      }
+      if (storageState === 'unknown') await ensureAnalyticsReady();
+    else analyticsActive = true;
+      return ok({
+        app_id: analyticsAppId(),
+        build_id: analyticsBuildId(),
+        session_id: ensureSessionId(),
+        storage_available: storageState === 'available'
+      });
+    }
+
+    if (storageState === 'unknown') await ensureAnalyticsReady();
+    else analyticsActive = true;
+
+    switch (action) {
+      case 'getState':
+        return ok({
+          app_id: analyticsAppId(),
+          build_id: analyticsBuildId(),
+          session_id: ensureSessionId(),
+          session_active: sessionActive,
+          install_id: canPersistInstallId() ? installId : '',
+          consent: consentState,
+          consent_required: analyticsCfg.require_consent,
+          queued: memQueue.length,
+          queued_bytes: memQueueBytes,
+          storage_available: storageState === 'available',
+          total_playtime_seconds: totalPlaytimeSeconds,
+          session_count: sessionCount,
+          current_screen: currentScreen,
+          player_group: playerGroup
+        });
+      case 'setConsent': {
+        var allowed = has(params, 'analytics') ? params.analytics === true : params.consent === true;
+        if (typeof params.required === 'boolean') {
+          analyticsCfg.require_consent = params.required;
+          analyticsCfg._consentConfigured = true;
+        }
+        consentState = allowed ? 'granted' : 'denied';
+        if (!allowed) {
+          stopFlushTimer();
+          memQueue = [];
+          memQueueBytes = 0;
+          installId = '';
+          if (storageState === 'available') {
+            await idbClear('queue');
+            await deleteMeta('install_id');
+            await saveMeta('consent', 'denied');
+          }
+          return ok({ consent: 'denied', queued: 0, install_id: '' });
+        }
+        if (storageState === 'available') {
+          await saveMeta('consent', 'granted');
+          ensureInstallId();
+        }
+        startFlushTimer();
+        return ok({ consent: 'granted', install_id: canPersistInstallId() ? installId : '', storage_available: storageState === 'available' });
+      }
+      case 'resetInstallId': {
+        if (!canPersistInstallId()) {
+          installId = '';
+          return ok({ install_id: '', storage_available: storageState === 'available' });
+        }
+        installId = distinctHex32(sessionId, installId);
+        await saveMeta('install_id', installId);
+        return ok({ install_id: installId });
+      }
+      case 'deleteMyData': {
+        stopFlushTimer();
+        memQueue = [];
+        memQueueBytes = 0;
+        installId = '';
+        levelAttempts = {};
+        totalPlaytimeSeconds = 0;
+        sessionCount = 0;
+        globalFields = {};
+        playerGroup = '';
+        consentState = 'denied';
+        if (storageState === 'available') {
+          await idbClear('queue');
+          await idbClear('meta');
+          await saveMeta('consent', 'denied');
+        }
+        return ok({ cleared: true, consent: 'denied' });
+      }
+      case 'setGlobalFields': {
+        if (params.clear === true) { globalFields = {}; return ok({ global_fields: {} }); }
+        var src = isObj(params.fields) ? params.fields : params;
+        var next = Object.assign({}, globalFields);
+        Object.keys(src).forEach(function (k) {
+          if (k === 'clear' || k === 'fields') return;
+          if (src[k] === null || src[k] === undefined || src[k] === '') delete next[k];
+          else next[k] = src[k];
+        });
+        var keys = Object.keys(next);
+        if (keys.length > ANALYTICS_MAX_GLOBAL_FIELDS) {
+          return fail('BAD_REQUEST', 'at most 3 global fields are allowed');
+        }
+        globalFields = next;
+        return ok({ global_fields: clone(globalFields) });
+      }
+      case 'setPlayerGroup': {
+        var g = str(has(params, 'group') ? params.group : params.test_version).trim().slice(0, 64);
+        playerGroup = g;
+        return ok({ player_group: playerGroup });
+      }
+      case 'startSession':
+        return startAnalyticsSession(params);
+      case 'endSession':
+        return endAnalyticsSession(params);
+      case 'flush':
+        return flushAnalytics({ force: true, keepalive: params.keepalive === true });
+      case 'track': {
+        var evName = str(params.name || params.event).trim().toLowerCase();
+        if (!evName || evName.length > 128) return fail('BAD_REQUEST', 'event name is required');
+        var merged = {};
+        if (isObj(params.properties)) Object.assign(merged, params.properties);
+        if (isObj(params.fields)) Object.assign(merged, params.fields);
+        Object.keys(params).forEach(function (k) {
+          if (k === 'name' || k === 'event' || k === 'fields' || k === 'properties') return;
+          if (!has(merged, k)) merged[k] = params[k];
+        });
+        return enqueueRecord(buildEventRecord(evName, merged));
+      }
+      case 'levelStart':
+      case 'levelComplete':
+      case 'levelFail': {
+        var level = str(params.level).trim();
+        if (!level) return fail('BAD_REQUEST', 'level is required');
+        var lf = pickFields(params, ['world', 'stage', 'score', 'attempt', 'seconds', 'reason']);
+        lf.level = level;
+        if (action === 'levelStart') {
+          var nextAttempt = (levelAttempts[level] || 0) + 1;
+          levelAttempts[level] = nextAttempt;
+          if (lf.attempt === undefined) lf.attempt = nextAttempt;
+          if (storageState === 'available') saveMeta('attempts', levelAttempts).then(noop, noop);
+          return enqueueRecord(buildEventRecord('level_start', lf));
+        }
+        if (lf.attempt === undefined) lf.attempt = levelAttempts[level] || 1;
+        return enqueueRecord(buildEventRecord(action === 'levelComplete' ? 'level_complete' : 'level_fail', lf));
+      }
+      case 'currencyEarned':
+      case 'currencySpent': {
+        var currency = str(params.currency).trim();
+        var amt = Number(params.amount);
+        if (!currency) return fail('BAD_REQUEST', 'currency is required');
+        if (!isFinite(amt) || amt <= 0) return fail('BAD_REQUEST', 'amount must be greater than 0');
+        var cf = pickFields(params, ['item_type', 'item_id', 'balance']);
+        cf.currency = currency;
+        cf.amount = amt;
+        return enqueueRecord(buildEventRecord(action === 'currencyEarned' ? 'currency_earned' : 'currency_spent', cf));
+      }
+      case 'itemAcquired':
+      case 'itemUsed': {
+        var itemId = str(params.item_id).trim();
+        if (!itemId) return fail('BAD_REQUEST', 'item_id is required');
+        var itf = pickFields(params, ['item_type', 'amount', 'source']);
+        itf.item_id = itemId;
+        return enqueueRecord(buildEventRecord(action === 'itemAcquired' ? 'item_acquired' : 'item_used', itf));
+      }
+      case 'matchStart':
+      case 'matchEnd': {
+        var mf = pickFields(params, ['mode', 'map', 'result', 'score', 'seconds', 'players']);
+        return enqueueRecord(buildEventRecord(action === 'matchStart' ? 'match_start' : 'match_end', mf));
+      }
+      case 'tutorialStep': {
+        if (params.step === undefined || params.step === null || str(params.step).trim() === '') {
+          return fail('BAD_REQUEST', 'step is required');
+        }
+        var tf = pickFields(params, ['step', 'name', 'completed']);
+        return enqueueRecord(buildEventRecord('tutorial_step', tf));
+      }
+      case 'uiAction': {
+        var uiName = str(params.name).trim();
+        if (!uiName) return fail('BAD_REQUEST', 'name is required');
+        var uf = pickFields(params, ['screen']);
+        uf.name = uiName;
+        if (!uf.screen && currentScreen) uf.screen = currentScreen;
+        return enqueueRecord(buildEventRecord('ui_action', uf));
+      }
+      case 'screen': {
+        var sc = str(params.screen || params.name).trim();
+        if (!sc) return fail('BAD_REQUEST', 'screen name is required');
+        currentScreen = sc;
+        var sf = Object.assign({}, isObj(params.fields) ? params.fields : {});
+        sf.name = 'screen_view';
+        sf.screen = sc;
+        return enqueueRecord(buildEventRecord('ui_action', sf));
+      }
+      case 'purchase': {
+        var pCur = str(params.currency).trim().toUpperCase();
+        var pAmt = Number(params.amount);
+        var pItem = str(params.item_id).trim();
+        if (!ISO_CURRENCY_RE.test(pCur)) return fail('BAD_REQUEST', 'currency must be a 3-letter ISO code');
+        if (!isFinite(pAmt) || Math.floor(pAmt) !== pAmt || pAmt <= 0) return fail('BAD_REQUEST', 'amount must be positive integer cents');
+        if (!pItem) return fail('BAD_REQUEST', 'item_id is required');
+        var pf = pickFields(params, ['item_type', 'place', 'store', 'transaction_id']);
+        pf.currency = pCur;
+        pf.amount = pAmt;
+        pf.item_id = pItem;
+        return enqueueRecord(buildEventRecord('purchase', pf));
+      }
+      case 'adEvent':
+      case 'ad': {
+        var adAction = str(params.action).trim();
+        var adType = str(params.ad_type).trim();
+        if (!adAction || !adType) return fail('BAD_REQUEST', 'action and ad_type are required');
+        var af = pickFields(params, ['network', 'placement', 'revenue', 'currency', 'reason', 'seconds']);
+        af.action = adAction;
+        af.ad_type = adType;
+        return enqueueRecord(buildEventRecord('ad_event', af));
+      }
+      case 'errorEvent':
+      case 'error': {
+        var sev = str(params.severity).trim();
+        var msg = str(params.message).trim();
+        if (!sev || !msg) return fail('BAD_REQUEST', 'severity and message are required');
+        var ef = pickFields(params, ['where']);
+        ef.severity = sev;
+        ef.message = msg;
+        return enqueueRecord(buildEventRecord('error_event', ef));
+      }
+      default:
+        return fail('BAD_REQUEST', 'unknown analytics action ' + action);
+    }
+  }
+
   async function dispatch(method, params) {
     var dot = method.indexOf('.');
     var ns = dot < 0 ? method : method.slice(0, dot);
@@ -694,8 +1989,16 @@
         await ensureReady();
         var st = { signed_in: authState.signed_in, guest: !authState.signed_in };
         if (authState.signed_in && authState.user_id) st.user_id = authState.user_id;
+        if (authState.signed_in && init && isObj(init.player)) {
+          if (init.player.display_name) st.display_name = str(init.player.display_name);
+          if (init.player.avatar_url) st.avatar_url = str(init.player.avatar_url);
+          if (init.player.username) st.username = str(init.player.username);
+        }
+        if (init && isObj(init.game) && init.game.uid) st.game_uid = str(init.game.uid);
         return ok(st);
       }
+      case 'auth.logout':
+        return playPost(method, params);
       case 'auth.promptSignIn':
         if (!inFrame || !(await waitLinked(3000))) return fail('NO_HOST', 'there is no host page, use the game\'s own sign-in');
         return hostRpc('auth.promptSignIn', { reason: str(params.reason) }, 15000);
@@ -718,10 +2021,38 @@
         tokens.lobby = null;
         delete tokenInflight.lobby;
         iceCache = {};
+        closeLobby();
         return ok({});
+      case 'lobby.send':
+        return lobbyOp('game_action', { action_id: str(params.action_id), params: isObj(params.params) ? params.params : {} }, params);
+      case 'lobby.start':
+        return lobbyOp('game_action', { action_id: 'start_game', params: isObj(params.params) ? params.params : {} }, params);
+      case 'lobby.ready':
+        return lobbyOp('game_action', { action_id: 'ready', params: { ready: params.ready !== false } }, params);
+      case 'lobby.kick':
+        return lobbyOp('game_action', { action_id: 'kick', params: { peer_id: str(params.peer_id) } }, params);
+      case 'lobby.chat':
+        return lobbyOp('chat_lobby', { message: str(params.message).slice(0, 256), meta: isObj(params.meta) ? params.meta : {} }, params);
+      case 'lobby.data':
+        return lobbyOp('get_data', { scope: 'lobby', lobby_id: str(params.lobby || params.lobby_id), keys: Array.isArray(params.keys) ? params.keys : ['public_data', 'tags'] }, params);
+      case 'bugs.report':
+      case 'bugs.notices':
+      case 'bugs.ack':
+      case 'patches.notices':
+      case 'patches.ack':
+      case 'player.ownership':
+      case 'player.progress':
+      case 'player.achievement':
+      case 'player.stat':
+      case 'player.event':
+      case 'player.events':
+      case 'player.transfer':
+      case 'chat.token':
+        return playPost(method, params);
       default:
         break;
     }
+    if (ns === 'analytics') return analyticsDispatch(action, params);
     if (ns === 'social') return socialCall(action, params);
     if (dot > 0 && has(NS, ns)) return nsCall(ns, action, params);
     return fail('BAD_REQUEST', 'unknown method ' + method);
@@ -859,14 +2190,15 @@
     try {
       win.addEventListener('blur', function () { setFocus(false); });
       win.addEventListener('focus', function () { setFocus(true); });
-      win.addEventListener('pagehide', function () { setVisible(false); flushFs(); });
-      win.addEventListener('pageshow', function () { setVisible(true); });
-      win.addEventListener('online', function () { emit('net.online', {}); });
+      win.addEventListener('pagehide', function () { setVisible(false); flushFs(); onAnalyticsVisibility(false, true); });
+      win.addEventListener('pageshow', function () { setVisible(true); onAnalyticsVisibility(true, false); });
+      win.addEventListener('online', function () { emit('net.online', {}); if (analyticsActive && memQueue.length > 0) flushAnalytics({ force: false }).then(noop, noop); });
       win.addEventListener('offline', function () { emit('net.offline', {}); });
       if (doc && doc.addEventListener) {
         doc.addEventListener('visibilitychange', function () {
           var hidden = doc.visibilityState === 'hidden' || doc.hidden === true;
           setVisible(!hidden);
+          onAnalyticsVisibility(!hidden, false);
           if (hidden) { setFocus(false); flushFs(); } else { try { setFocus(doc.hasFocus ? !!doc.hasFocus() : true); } catch (e) { setFocus(true); } }
         });
       }
@@ -941,6 +2273,7 @@
       SURFACE.forEach(function (k) {
         try { Object.defineProperty(fn, k, { value: sdk[k], enumerable: true, configurable: true, writable: false }); } catch (e) { /* ignore */ }
       });
+      try { Object.defineProperty(fn, 'getSessionId', { value: sdk.getSessionId, enumerable: false, configurable: true, writable: false }); } catch (e) { /* ignore */ }
       try { Object.defineProperty(fn, '__bridge', { value: true, enumerable: false, configurable: true, writable: false }); } catch (e) { /* ignore */ }
     }
     try {
@@ -965,6 +2298,7 @@
     getInitDataJson: getInitDataJson,
     getServerNowMs: serverNow
   };
+  Object.defineProperty(api, 'getSessionId', { value: getAnalyticsSessionId, enumerable: false });
   Object.defineProperty(api, '__bridge', { value: true });
   Object.freeze(api);
   publish(api);

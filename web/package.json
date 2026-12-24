@@ -1,0 +1,30 @@
+{
+  "name": "@blazium-games/web",
+  "version": "1.2.0",
+  "description": "Plain JavaScript and TypeScript SDK for Blazium web games with typed analytics, IndexedDB queueing, visibility sessions, consent and keepalive delivery.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./index.cjs",
+  "module": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs",
+      "require": "./index.cjs"
+    },
+    "./sdk": "./blazium-sdk.js"
+  },
+  "files": [
+    "blazium-sdk.js",
+    "index.mjs",
+    "index.cjs",
+    "index.d.ts",
+    "README.md"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/blazium-games/games_sdk",
+    "directory": "web"
+  }
+}
