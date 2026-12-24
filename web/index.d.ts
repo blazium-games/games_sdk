@@ -45,6 +45,7 @@ export interface AnalyticsConfig {
   require_consent?: boolean;
   debug_build?: boolean;
   editor?: boolean;
+  /** Test mode: marks events as tests, sends each one at once and prints the answer to the console. Leave it off for players. */
   editor_test?: boolean;
   flush_interval_ms?: number;
   flush_threshold?: number;

@@ -1,5 +1,5 @@
 /*
- * Blazium web bridge SDK, version 1.2.0.
+ * Blazium web bridge SDK, version 1.4.0.
  *
  * Served by the play origin as /blazium-sdk.js and loaded early in <head>. It defines window.Blazium.
  * Plain ES2017, no inline script needed. Loading it twice is harmless.
@@ -12,7 +12,7 @@
   'use strict';
   if (!win || (win.Blazium && win.Blazium.__bridge)) return;
 
-  var VERSION = '1.2.0';
+  var VERSION = '1.4.0';
   var PROTO = '1.0';
   var SAPI = 'https://sapi.blazium.online';
   var MANIFEST = 'https://api.blazium.online/api/v1/runtime/games/';
@@ -276,6 +276,8 @@
   function resetAuthCaches() {
     epoch++;
     tokens = { sapi: null, lobby: null };
+    launchRows = {};
+    launchTokenRetryAt = 0;
     tokenInflight = {};
     iceCache = {};
     closeLobby();
@@ -903,6 +905,8 @@
   var flushTimer = null;
   var flushInflight = null;
   var unloadInflightIds = {};
+  var launchRows = {}; // launch events recorded in this page for the player who is signed in now
+  var launchTokenRetryAt = 0;
   var retryFailures = 0;
   var nextRetryAt = 0;
 
@@ -1202,6 +1206,7 @@
     var drop = {};
     for (var i = 0; i < ids.length; i++) {
       drop[ids[i]] = 1;
+      delete launchRows[ids[i]];
       idbDelete('queue', ids[i]).then(noop, noop);
     }
     var kept = [];
@@ -1400,6 +1405,61 @@
     return { body: body, ids: ids, count: out.length };
   }
 
+  // Test mode (editor_test): print what the service said about each event.
+  function printTestLine(line, problem) {
+    try {
+      var c = win.console;
+      var out = problem ? c && c.warn : c && (c.info || c.log);
+      if (out) out.call(c, '[Blazium test] ' + line);
+    } catch (e) { /* ignore */ }
+  }
+  function explainTestBatch(batch, status, answer) {
+    var body = JSON.parse(batch.body);
+    if (!body.editor_test) return; // the setting may have changed since this was sent
+    var sent = body.events;
+    var rows = isObj(answer) && Array.isArray(answer.results) ? answer.results : [];
+    var refused = isObj(answer) && Array.isArray(answer.rejected) ? answer.rejected : [];
+    var error = isObj(answer) && isObj(answer.error) ? str(answer.error.message) : '';
+    var find = function (list, i) { return list.filter(function (r) { return isObj(r) && r.index === i; })[0] || {}; };
+    sent.forEach(function (ev, i) {
+      if (!status) return printTestLine(ev.event + ': not sent. The service could not be reached.', true);
+      var no = find(refused, i);
+      if (status > 299 && refused.length > 0 && !has(no, 'index')) return; // sent again without the refused ones
+      if (status < 200 || status > 299 || has(no, 'index')) {
+        return printTestLine(ev.event + ': refused. ' + (str(find(rows, i).message) || str(no.message) || error || 'The service answered ' + status + '.'), true);
+      }
+      var warnings = find(rows, i).warnings;
+      if (!Array.isArray(warnings) || warnings.length === 0) return printTestLine(ev.event + ': accepted.', false);
+      warnings.forEach(function (w) { printTestLine(ev.event + ': accepted, but ' + str(isObj(w) && w.message), true); });
+    });
+  }
+
+  // The store counts a launch when it comes with an "events" token. Only a signed-in player who said yes
+  // to analytics gets one. Everyone else's events are sent as before, without a token.
+  function mayCountLaunches() {
+    return authState.signed_in && consentState === 'granted' && !analyticsCfg.editor_test && !analyticsCfg.editor &&
+      !analyticsCfg.debug_build && !str(analyticsCfg.endpoint).trim() && analyticsAppId() === gameUid();
+  }
+  function launchRow(r) { return has(launchRows, r.event_id); }
+  function heldLaunchToken() {
+    var t = tokens.events;
+    return t && t.epoch === epoch && t.exp - Date.now() > 30000 ? t.token : '';
+  }
+  async function launchToken() {
+    if (heldLaunchToken()) return heldLaunchToken();
+    if (Date.now() < launchTokenRetryAt) return '';
+    var timer;
+    try {
+      await Promise.race([getToken('events'), new Promise(function (_, no) { timer = win.setTimeout(no, REQUEST_TIMEOUT); })]);
+    } catch (e) {
+      // Without a token the events are still stored, they only do not count for the store.
+      launchTokenRetryAt = Date.now() + 10 * 60 * 1000;
+    } finally {
+      win.clearTimeout(timer);
+    }
+    return heldLaunchToken();
+  }
+
   function sendDirectNoQueue(record) {
     var appId = analyticsAppId();
     var buildId = analyticsBuildId();
@@ -1423,8 +1483,12 @@
       headers: headers,
       body: batch.body
     }).then(function (res) {
+      if (analyticsCfg.editor_test) {
+        readJSON(res).then(function (read) { explainTestBatch(batch, res.status, read.json); }).then(noop, noop);
+      }
       return { sent: res && res.ok ? 1 : 0, accepted: res && res.ok ? 1 : 0, rejected: 0, queued: 0, storage_blocked: true };
     }, function () {
+      explainTestBatch(batch, 0, null);
       return { sent: 0, accepted: 0, rejected: 0, queued: 0, storage_blocked: true };
     });
   }
@@ -1438,6 +1502,8 @@
       sendDirectNoQueue(record).then(noop, noop);
       return ok({ event_id: record.event_id, session_id: record.payload.session_id, queued: false, direct: true, anonymous: true });
     }
+    var counts = consentState === 'granted' && has(LAUNCH_EVENTS, record.payload.event) && record.payload.anonymous === false && record.payload.session_id === sessionId;
+    if (counts) launchRows[record.event_id] = 1;
     memQueue.push(record);
     memQueueBytes += record.bytes;
     enforceQueueBounds();
@@ -1445,7 +1511,9 @@
       idbPut('queue', record).then(noop, noop);
     }
     startFlushTimer();
-    if (memQueue.length >= Math.max(1, analyticsCfg.flush_threshold)) {
+    // A saved launch cannot prove its player on the next visit, so it does not wait.
+    var now = counts && (record.payload.event === 'boot_ok' || record.payload.event === 'crash') && mayCountLaunches();
+    if (now || analyticsCfg.editor_test || memQueue.length >= Math.max(1, analyticsCfg.flush_threshold)) {
       flushAnalytics({ force: false }).then(noop, noop);
     }
     return ok({ event_id: record.event_id, session_id: record.payload.session_id, queued: true, queue_size: memQueue.length });
@@ -1469,7 +1537,19 @@
     pruneExpiredQueue();
     var pending = memQueue.filter(function (r) { return !unloadInflightIds[r.event_id]; });
     if (pending.length === 0) return false;
-    var batch = buildBatchEnvelope(pending, ANALYTICS_MAX_BEACON_BYTES);
+    var token = win.fetch && mayCountLaunches() ? heldLaunchToken() : '';
+    var launches = token ? pending.filter(launchRow) : [];
+    if (launches.length > 0 && launches.length < pending.length) {
+      var first = sendUnloadBatch(launches, ANALYTICS_MAX_BEACON_BYTES / 4, token);
+      var rest = pending.filter(function (r) { return !launchRow(r); });
+      return sendUnloadBatch(rest, ANALYTICS_MAX_BEACON_BYTES * 3 / 4, '') || first;
+    }
+    return sendUnloadBatch(pending, ANALYTICS_MAX_BEACON_BYTES, launches.length > 0 ? token : '');
+  }
+  function sendUnloadBatch(pending, maxBytes, token) {
+    var appId = analyticsAppId();
+    var buildId = analyticsBuildId();
+    var batch = buildBatchEnvelope(pending, maxBytes);
     if (!batch) return false;
     var url = analyticsEndpoint();
     var headers = {
@@ -1478,6 +1558,7 @@
       'X-App-Id': appId,
       'X-Build-Id': buildId
     };
+    if (token) headers.Authorization = 'Bearer ' + token;
     if (win.fetch) {
       try {
         var sentIds = batch.ids.slice();
@@ -1495,6 +1576,9 @@
           p.then(function (res) {
             sentIds.forEach(function (id) { delete unloadInflightIds[id]; });
             if (res && res.ok) removeQueueIds(sentIds);
+            if (analyticsCfg.editor_test) {
+              return readJSON(res).then(function (read) { explainTestBatch(batch, res.status, read.json); }).then(noop, noop);
+            }
           }, function () {
             sentIds.forEach(function (id) { delete unloadInflightIds[id]; });
           });
@@ -1543,8 +1627,24 @@
       var totalRejected = 0;
       var maxRounds = 10;
       for (var round = 0; round < maxRounds && memQueue.length > 0; round++) {
-        var batch = buildBatchEnvelope(memQueue, ANALYTICS_MAX_REQUEST_BYTES);
+        var records = memQueue;
+        var token = '';
+        if (mayCountLaunches() && memQueue.some(launchRow)) {
+          token = await launchToken();
+          if (!consentAllowsTracking() || memQueue.length === 0) break;
+          // The player or the answer may have changed during the request.
+          if (token && token === heldLaunchToken() && mayCountLaunches() && memQueue.some(launchRow)) records = memQueue.filter(launchRow);
+          else token = '';
+        }
+        var batch = buildBatchEnvelope(records, ANALYTICS_MAX_REQUEST_BYTES);
         if (!batch) break;
+        var headers = {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'X-App-Id': appId,
+          'X-Build-Id': buildId
+        };
+        if (token) headers.Authorization = 'Bearer ' + token;
         var res;
         try {
           res = await timedFetch(analyticsEndpoint(), {
@@ -1552,21 +1652,18 @@
             credentials: 'omit',
             mode: 'cors',
             cache: 'no-store',
-            headers: {
-              'Content-Type': 'application/json',
-              Accept: 'application/json',
-              'X-App-Id': appId,
-              'X-Build-Id': buildId
-            },
+            headers: headers,
             body: batch.body
           }, REQUEST_TIMEOUT);
         } catch (e) {
+          explainTestBatch(batch, 0, null);
           retryFailures++;
           nextRetryAt = Date.now() + Math.min(60000, 1000 * Math.pow(2, Math.min(6, retryFailures - 1)));
           return fail('NETWORK', 'analytics could not be delivered', true, { queued: memQueue.length });
         }
         noteDate(res);
         var parsed = (await readJSON(res)).json;
+        explainTestBatch(batch, res.status, parsed);
         if (res.status >= 200 && res.status < 300) {
           retryFailures = 0;
           nextRetryAt = 0;
