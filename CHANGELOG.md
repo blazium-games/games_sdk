@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Each batch of analytics events says when it is sent (`sent_at`), so the service can correct the times of a computer whose clock is wrong. Before this, every event of such a computer was refused. A clock that is set forward while the game runs no longer deletes the events that wait, and one that is set back no longer holds back the next send.
 - Linux: `libblazium_api.so` loads on systems with glibc 2.28 or newer, such as Ubuntu 20.04, Ubuntu 22.04 and Debian 12. Earlier releases needed glibc 2.38. The functions are the same.
 - Linux: the SDK refuses a local host that has anonymous or writable executable memory, or installed code pages that were rewritten in memory, and checks the same host process again before every request it sends and every reply it accepts.
 - Standalone mode no longer treats a session token as proof of who is signed in. A saved session (`"persist"`) or one passed to `BlaziumAPI_RestoreSession` is used only after the Blazium account service accepts that exact token. Offline, or on any refusal, the player stays signed out and the saved copy is removed.

@@ -845,7 +845,8 @@
   var HEX32_RE = /^[0-9a-f]{32}$/;
   var ISO_CURRENCY_RE = /^[A-Za-z]{3}$/;
   var LAUNCH_EVENTS = { session_start: 1, session_end: 1, boot_ok: 1, first_input: 1, quit: 1, crash: 1 };
-  var HIGH_PRIORITY_EVENTS = { session_start: 1, session_end: 1, purchase: 1 };
+  var PUBLIC_LAUNCH_MILESTONES = { session_start: 1, session_end: 1, boot_ok: 1, first_input: 1, quit: 1 };
+  var HIGH_PRIORITY_EVENTS = { session_start: 1, session_end: 1, boot_ok: 1, first_input: 1, quit: 1, purchase: 1 };
   var MED_PRIORITY_EVENTS = {
     level_start: 1, level_complete: 1, level_fail: 1,
     currency_earned: 1, currency_spent: 1,
@@ -1378,10 +1379,12 @@
   function buildBatchEnvelope(records, maxBytes) {
     var out = [];
     var ids = [];
-    var base = { partial: true, events: [] };
+    // The service corrects the event times when the clock is wrong. Each attempt builds this again.
+    var base = { sent_at: Math.floor(serverNow() / 1000), partial: true, events: [] };
     if (analyticsCfg.editor) base.editor = true;
     if (analyticsCfg.debug_build) base.debug_build = true;
     if (analyticsCfg.editor_test) base.editor_test = true;
+    if (analyticsCfg.config_version) base.config_version = str(analyticsCfg.config_version).slice(0, 64);
     var baseBytes = byteLen(JSON.stringify(base));
     var used = baseBytes;
     for (var i = 0; i < records.length && out.length < ANALYTICS_MAX_BATCH_EVENTS; i++) {
@@ -1762,7 +1765,94 @@
     var rec = buildEventRecord('session_end', { seconds: secs }, ct !== undefined ? { session_id: sid, client_time: ct } : { session_id: sid });
     var r = enqueueRecord(rec);
     if (!r.ok) return r;
+    if (str(params.reason).trim().toLowerCase() === 'quit' || params.quit === true) {
+      var quitRec = buildEventRecord('quit', {}, ct !== undefined ? { session_id: sid, client_time: ct } : { session_id: sid });
+      if (quitRec) enqueueRecord(quitRec);
+    }
     return ok(Object.assign({}, r.data, { session_id: sid, seconds: secs, total_playtime_seconds: totalPlaytimeSeconds }));
+  }
+
+  function isPublicLaunchBatch(params) {
+    if (!isObj(params) || params.partial !== true || !Array.isArray(params.events) ||
+        params.events.length === 0 || params.events.length > ANALYTICS_MAX_BATCH_EVENTS) {
+      return false;
+    }
+    for (var i = 0; i < params.events.length; i++) {
+      var ev = params.events[i];
+      if (!isObj(ev)) return false;
+      var name = str(ev.event).trim().toLowerCase();
+      if (!has(PUBLIC_LAUNCH_MILESTONES, name)) return false;
+    }
+    return true;
+  }
+
+  async function sendPublicLaunchBatch(params) {
+    if (!win.fetch) return fail('NETWORK', 'fetch is not available', true);
+    var appId = analyticsAppId();
+    var buildId = str(params.build_id).trim() || analyticsBuildId();
+    if (!buildId && Array.isArray(params.events) && isObj(params.events[0])) {
+      buildId = str(params.events[0].build_id).trim();
+    }
+    if (!appId || !buildId) {
+      return fail('BAD_REQUEST', 'app_id and build_id are required to send launch events');
+    }
+    var fallbackSid = ensureSessionId();
+    var nowSec = Math.floor(serverNow() / 1000);
+    var clean = [];
+    for (var i = 0; i < params.events.length; i++) {
+      var src = params.events[i];
+      var name = str(src.event).trim().toLowerCase();
+      var sid = isHex32(src.session_id) ? src.session_id : fallbackSid;
+      var eid = isHex32(src.event_id) && src.event_id !== sid ? src.event_id : distinctHex32('', sid);
+      var ct = typeof src.client_time === 'number' && isFinite(src.client_time) ? Math.floor(src.client_time) : nowSec;
+      var row = {
+        event: name,
+        event_id: eid,
+        session_id: sid,
+        client_time: ct,
+        anonymous: true
+      };
+      if (name === 'session_end') {
+        row.seconds = clampInt(src.seconds !== undefined ? src.seconds : 0, 0, 86400);
+      } else if (name === 'boot_ok' || name === 'first_input') {
+        row.ms = clampInt(src.ms !== undefined ? src.ms : 0, 0, 600000);
+      }
+      clean.push(row);
+    }
+    var envelope = { partial: true, events: clean };
+    if (params.editor === true || analyticsCfg.editor) envelope.editor = true;
+    if (params.debug_build === true || analyticsCfg.debug_build) envelope.debug_build = true;
+    if (params.editor_test === true || analyticsCfg.editor_test) envelope.editor_test = true;
+    var res;
+    try {
+      res = await timedFetch(analyticsEndpoint(), {
+        method: 'POST',
+        credentials: 'omit',
+        mode: 'cors',
+        cache: 'no-store',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'X-App-Id': appId,
+          'X-Build-Id': buildId
+        },
+        body: JSON.stringify(envelope)
+      }, REQUEST_TIMEOUT);
+    } catch (e) {
+      return fail('NETWORK', 'launch events could not be delivered', true);
+    }
+    noteDate(res);
+    var parsed = (await readJSON(res)).json;
+    if (res.status >= 200 && res.status < 300) {
+      return ok(isObj(parsed) ? parsed : { ok: true, count: clean.length, inserted: clean.length, rejected: [] });
+    }
+    if (res.status === 429 || res.status >= 500) {
+      return fail(res.status === 429 ? 'RATE_LIMITED' : 'SERVER_ERROR', 'launch events will retry later', true, { status: res.status });
+    }
+    var msg = isObj(parsed) && isObj(parsed.error) && typeof parsed.error.message === 'string'
+      ? parsed.error.message
+      : (isObj(parsed) && typeof parsed.error === 'string' ? parsed.error : 'launch events were refused');
+    return fail(res.status === 400 || res.status === 413 || res.status === 422 ? 'BAD_REQUEST' : 'AUTH_REQUIRED', msg, false, { status: res.status });
   }
 
   function onAnalyticsVisibility(visible, isPagehide) {
@@ -1873,6 +1963,11 @@
         });
       case 'setConsent': {
         var allowed = has(params, 'analytics') ? params.analytics === true : params.consent === true;
+        // A no to analytics or to errors also stops the error reports of the page. A yes is not passed on:
+        // the page asks the player itself.
+        if (win.blaziumErrorReports && (params.errors === false || (!allowed && params.errors !== true))) {
+          win.blaziumErrorReports.off();
+        }
         if (typeof params.required === 'boolean') {
           analyticsCfg.require_consent = params.required;
           analyticsCfg._consentConfigured = true;
@@ -1917,6 +2012,7 @@
         globalFields = {};
         playerGroup = '';
         consentState = 'denied';
+        if (win.blaziumErrorReports) win.blaziumErrorReports.off();
         if (storageState === 'available') {
           await idbClear('queue');
           await idbClear('meta');
@@ -1949,6 +2045,12 @@
         return startAnalyticsSession(params);
       case 'endSession':
         return endAnalyticsSession(params);
+      case 'bootOk':
+        return enqueueRecord(buildEventRecord('boot_ok', { ms: clampInt(params.ms !== undefined ? params.ms : 0, 0, 600000) }));
+      case 'firstInput':
+        return enqueueRecord(buildEventRecord('first_input', { ms: clampInt(params.ms !== undefined ? params.ms : 0, 0, 600000) }));
+      case 'quit':
+        return enqueueRecord(buildEventRecord('quit', {}));
       case 'flush':
         return flushAnalytics({ force: true, keepalive: params.keepalive === true });
       case 'track': {
@@ -2043,10 +2145,15 @@
       }
       case 'adEvent':
       case 'ad': {
-        var adAction = str(params.action).trim();
-        var adType = str(params.ad_type).trim();
+        var adAction = str(params.action).trim().toLowerCase();
+        var adType = str(params.ad_type).trim().toLowerCase();
         if (!adAction || !adType) return fail('BAD_REQUEST', 'action and ad_type are required');
         var af = pickFields(params, ['network', 'placement', 'revenue', 'currency', 'reason', 'seconds']);
+        if (af.currency !== undefined) {
+          var adCur = str(af.currency).trim().toUpperCase();
+          if (adCur) af.currency = adCur;
+          else delete af.currency;
+        }
         af.action = adAction;
         af.ad_type = adType;
         return enqueueRecord(buildEventRecord('ad_event', af));
@@ -2063,6 +2170,278 @@
       }
       default:
         return fail('BAD_REQUEST', 'unknown analytics action ' + action);
+    }
+  }
+
+  // ---------------------------------------------------------------- remote config (#780)
+
+  var RC_ENDPOINT = 'https://api.blazium.online/api/v1/public/config';
+  var RC_DEFAULT_REFRESH_MS = 300000;
+  var RC_MIN_REFRESH_MS = 30000;
+  var rcCfg = {
+    app_id: '',
+    build_id: '',
+    channel: 'stable',
+    endpoint: '',
+    refresh_interval_ms: RC_DEFAULT_REFRESH_MS
+  };
+  var rcState = {
+    loaded_for: '',
+    version: '',
+    etag: '',
+    channel: 'stable',
+    values: {},
+    updated_at: 0,
+    cached: false
+  };
+  var rcInflight = null;
+  var rcTimer = null;
+
+  function rcAppId() { return str(rcCfg.app_id || analyticsAppId() || gameUid()).trim(); }
+  function rcBuildId() { return str(rcCfg.build_id || analyticsBuildId() || 'web').trim(); }
+  function rcEndpoint() { return str(rcCfg.endpoint).trim() || RC_ENDPOINT; }
+  function rcStorageKey(appId) { return 'blazium:rc:' + appId; }
+
+  function rcLoadCache(appId) {
+    if (!appId) return false;
+    if (rcState.loaded_for === appId) return rcState.cached;
+    rcState = { loaded_for: appId, version: '', etag: '', channel: rcCfg.channel || 'stable', values: {}, updated_at: 0, cached: false };
+    try {
+      if (!win.localStorage || typeof win.localStorage.getItem !== 'function') return false;
+      var raw = win.localStorage.getItem(rcStorageKey(appId));
+      if (!raw) return false;
+      var parsed = JSON.parse(raw);
+      if (!isObj(parsed) || !isObj(parsed.values)) return false;
+      rcState.version = str(parsed.version).trim();
+      rcState.etag = str(parsed.etag).trim();
+      rcState.channel = str(parsed.channel || rcCfg.channel || 'stable').trim() || 'stable';
+      rcState.values = clone(parsed.values);
+      rcState.updated_at = typeof parsed.updated_at === 'number' ? parsed.updated_at : 0;
+      rcState.cached = true;
+      if (rcState.version && !analyticsCfg.config_version) {
+        analyticsCfg.config_version = rcState.version;
+      }
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function rcSaveCache(appId) {
+    if (!appId) return;
+    try {
+      if (!win.localStorage || typeof win.localStorage.setItem !== 'function') return;
+      win.localStorage.setItem(rcStorageKey(appId), JSON.stringify({
+        version: rcState.version,
+        etag: rcState.etag,
+        channel: rcState.channel,
+        values: rcState.values,
+        updated_at: rcState.updated_at
+      }));
+    } catch (e) { /* storage may be blocked in sandboxed frames */ }
+  }
+
+  function rcClearCache(appId) {
+    rcState = { loaded_for: appId || '', version: '', etag: '', channel: rcCfg.channel || 'stable', values: {}, updated_at: 0, cached: false };
+    analyticsCfg.config_version = '';
+    if (!appId) return;
+    try {
+      if (win.localStorage && typeof win.localStorage.removeItem === 'function') {
+        win.localStorage.removeItem(rcStorageKey(appId));
+      }
+    } catch (e) { /* ignore */ }
+  }
+
+  function rcStopTimer() {
+    if (rcTimer !== null) {
+      win.clearInterval(rcTimer);
+      rcTimer = null;
+    }
+  }
+
+  function rcStartTimer() {
+    rcStopTimer();
+    if (rcCfg.refresh_interval_ms <= 0) return;
+    var ms = Math.max(RC_MIN_REFRESH_MS, rcCfg.refresh_interval_ms);
+    rcTimer = win.setInterval(function () {
+      refreshRemoteConfig({}).then(noop, noop);
+    }, ms);
+  }
+
+  async function rcRolloutKey(appId) {
+    // Remote config works without analytics consent and never sends an install ID
+    // when analytics is denied or not consented.
+    if (!canPersistInstallId() || !installId) return '';
+    try {
+      if (win.crypto && win.crypto.subtle && typeof win.crypto.subtle.digest === 'function' && win.TextEncoder) {
+        var bytes = new win.TextEncoder().encode('rc:v1:' + appId + ':' + installId);
+        var digest = await win.crypto.subtle.digest('SHA-256', bytes);
+        var arr = new Uint8Array(digest);
+        var hex = '';
+        for (var i = 0; i < arr.length; i++) hex += (arr[i] < 16 ? '0' : '') + arr[i].toString(16);
+        return hex;
+      }
+    } catch (e) { /* ignore */ }
+    return '';
+  }
+
+  async function refreshRemoteConfig(params) {
+    params = isObj(params) ? params : {};
+    var appId = str(params.app_id).trim() || rcAppId();
+    var buildId = str(params.build_id).trim() || rcBuildId();
+    var channel = str(params.channel).trim().toLowerCase() || rcCfg.channel || 'stable';
+    if (!appId || !buildId) return fail('BAD_REQUEST', 'app_id and build_id are required');
+    rcLoadCache(appId);
+    if (rcInflight) return rcInflight;
+    if (!win.fetch) {
+      return ok({ version: rcState.version, channel: rcState.channel, values: clone(rcState.values), cached: rcState.cached, offline: true });
+    }
+    var p = (async function () {
+      var q = {
+        app_id: appId,
+        build_id: buildId,
+        platform: 'web',
+        channel: channel
+      };
+      var lang = str(nav && nav.language).trim().replace(/_/g, '-').toLowerCase();
+      if (lang) q.language = lang;
+      if (consentAllowsTracking() && storageState === 'available') {
+        q.new_player = sessionCount <= 1 ? 'true' : 'false';
+      }
+      var rk = await rcRolloutKey(appId);
+      if (rk) q.rollout_key = rk;
+      var url = rcEndpoint() + '?' + queryString(q);
+      var headers = {
+        Accept: 'application/json',
+        'X-App-Id': appId,
+        'X-Build-Id': buildId
+      };
+      if (rcState.etag && params.force !== true) {
+        headers['If-None-Match'] = rcState.etag;
+      }
+      var res;
+      try {
+        res = await timedFetch(url, {
+          method: 'GET',
+          credentials: 'omit',
+          mode: 'cors',
+          cache: 'no-store',
+          headers: headers
+        }, REQUEST_TIMEOUT);
+      } catch (e) {
+        return ok({ version: rcState.version, channel: rcState.channel, values: clone(rcState.values), cached: rcState.cached, offline: true });
+      }
+      if (res.status === 304) {
+        return ok({ version: rcState.version, channel: rcState.channel, values: clone(rcState.values), not_modified: true, cached: rcState.cached });
+      }
+      if (!res.ok) {
+        return ok({ version: rcState.version, channel: rcState.channel, values: clone(rcState.values), cached: rcState.cached, status: res.status });
+      }
+      var parsed = (await readJSON(res)).json;
+      var data = isObj(parsed) && isObj(parsed.data) ? parsed.data : parsed;
+      if (!isObj(data) || !isObj(data.values)) {
+        return ok({ version: rcState.version, channel: rcState.channel, values: clone(rcState.values), cached: rcState.cached });
+      }
+      var nextValues = clone(data.values);
+      var nextVersion = str(data.version).trim();
+      var nextChannel = str(data.channel || channel).trim() || 'stable';
+      var nextEtag = headerOf(res, 'etag').trim();
+      var prevJson = JSON.stringify(rcState.values);
+      var nextJson = JSON.stringify(nextValues);
+      var changed = prevJson !== nextJson || rcState.version !== nextVersion;
+      rcState.values = nextValues;
+      rcState.version = nextVersion;
+      rcState.channel = nextChannel;
+      if (nextEtag) rcState.etag = nextEtag;
+      rcState.updated_at = Date.now();
+      rcState.cached = true;
+      if (nextVersion) analyticsCfg.config_version = nextVersion;
+      rcSaveCache(appId);
+      if (changed) {
+        emit('config.updated', { version: rcState.version, channel: rcState.channel, values: clone(rcState.values) });
+      }
+      return ok({ version: rcState.version, channel: rcState.channel, values: clone(rcState.values), changed: changed, cached: true });
+    })();
+    rcInflight = p;
+    try { return await p; } finally { if (rcInflight === p) rcInflight = null; }
+  }
+
+  function rcTypedValue(kind, key, fallback) {
+    var k = str(key).trim();
+    if (!k || !has(rcState.values, k)) return kind === 'json' ? clone(fallback) : fallback;
+    var v = rcState.values[k];
+    switch (kind) {
+      case 'string':
+        return typeof v === 'string' ? v : fallback;
+      case 'number':
+        return typeof v === 'number' && isFinite(v) ? v : fallback;
+      case 'bool':
+        return typeof v === 'boolean' ? v : fallback;
+      case 'json':
+        if (v !== null && typeof v === 'object') return clone(v);
+        if (typeof v === 'string') {
+          try {
+            var p = JSON.parse(v);
+            if (p !== null && typeof p === 'object') return p;
+          } catch (e) { /* fall through */ }
+        }
+        return clone(fallback);
+      default:
+        return clone(v);
+    }
+  }
+
+  async function configDispatch(action, params) {
+    params = isObj(params) ? params : {};
+    var appId = str(params.app_id).trim() || rcAppId();
+    if (action === 'configure') {
+      if (typeof params.app_id === 'string') rcCfg.app_id = params.app_id.trim();
+      if (typeof params.build_id === 'string') rcCfg.build_id = params.build_id.trim();
+      if (typeof params.channel === 'string' && params.channel.trim()) rcCfg.channel = params.channel.trim().toLowerCase();
+      if (typeof params.endpoint === 'string') rcCfg.endpoint = params.endpoint.trim();
+      if (typeof params.refresh_interval_ms === 'number' && isFinite(params.refresh_interval_ms)) {
+        rcCfg.refresh_interval_ms = params.refresh_interval_ms <= 0 ? 0 : Math.max(RC_MIN_REFRESH_MS, Math.round(params.refresh_interval_ms));
+      }
+      appId = rcAppId();
+      rcLoadCache(appId);
+      if (params.auto_refresh !== false) {
+        // Non-blocking startup fetch and periodic refresh.
+        refreshRemoteConfig({}).then(noop, noop);
+        rcStartTimer();
+      } else {
+        rcStopTimer();
+      }
+      return ok({
+        app_id: appId,
+        build_id: rcBuildId(),
+        channel: rcState.channel,
+        version: rcState.version,
+        cached: rcState.cached,
+        values: clone(rcState.values)
+      });
+    }
+    rcLoadCache(appId);
+    switch (action) {
+      case 'refresh':
+        return refreshRemoteConfig(params);
+      case 'get':
+        return ok({ value: rcTypedValue('any', params.key, params.default), version: rcState.version });
+      case 'getString':
+        return ok({ value: rcTypedValue('string', params.key, typeof params.default === 'string' ? params.default : ''), version: rcState.version });
+      case 'getNumber':
+        return ok({ value: rcTypedValue('number', params.key, typeof params.default === 'number' && isFinite(params.default) ? params.default : 0), version: rcState.version });
+      case 'getBool':
+        return ok({ value: rcTypedValue('bool', params.key, params.default === true), version: rcState.version });
+      case 'getJson':
+        return ok({ value: rcTypedValue('json', params.key, params.default === undefined ? {} : params.default), version: rcState.version });
+      case 'getAll':
+        return ok({ version: rcState.version, channel: rcState.channel, values: clone(rcState.values), cached: rcState.cached });
+      case 'clearCache':
+        rcStopTimer();
+        rcClearCache(appId);
+        return ok({ cleared: true });
+      default:
+        return fail('BAD_REQUEST', 'unknown config action ' + action);
     }
   }
 
@@ -2142,7 +2521,20 @@
       case 'player.achievement':
       case 'player.stat':
       case 'player.event':
-      case 'player.events':
+        return playPost(method, params);
+      case 'player.events': {
+        if (isPublicLaunchBatch(params)) {
+          if (!authState.known || !authState.signed_in) {
+            return sendPublicLaunchBatch(params);
+          }
+          var relayed = await playPost(method, params);
+          if (!relayed.ok && relayed.error && relayed.error.code === 'AUTH_REQUIRED') {
+            return sendPublicLaunchBatch(params);
+          }
+          return relayed;
+        }
+        return playPost(method, params);
+      }
       case 'player.transfer':
       case 'chat.token':
         return playPost(method, params);
@@ -2150,6 +2542,7 @@
         break;
     }
     if (ns === 'analytics') return analyticsDispatch(action, params);
+    if (ns === 'config') return configDispatch(action, params);
     if (ns === 'social') return socialCall(action, params);
     if (dot > 0 && has(NS, ns)) return nsCall(ns, action, params);
     return fail('BAD_REQUEST', 'unknown method ' + method);
