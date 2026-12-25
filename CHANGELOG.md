@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Standalone mode sends bug reports. `BlaziumAPI_ReportBug` and `BlaziumAPI_ReportInGameBug` answered `standalone_unsupported` before. A signed-in player reports with their account, anybody else without one. Without a sign-in the report needs a build id (the argument, or `build_id` in `game.blaze`) and holds a picture of up to 2 MiB. The answer says whether the picture was sent. `BlaziumAPI_BugNotices` and `BlaziumAPI_AckBugNotices` work for a signed-in player.
 - Each batch of analytics events says when it is sent (`sent_at`), so the service can correct the times of a computer whose clock is wrong. Before this, every event of such a computer was refused. A clock that is set forward while the game runs no longer deletes the events that wait, and one that is set back no longer holds back the next send.
 - Linux: `libblazium_api.so` loads on systems with glibc 2.28 or newer, such as Ubuntu 20.04, Ubuntu 22.04 and Debian 12. Earlier releases needed glibc 2.38. The functions are the same.
 - Linux: the SDK refuses a local host that has anonymous or writable executable memory, or installed code pages that were rewritten in memory, and checks the same host process again before every request it sends and every reply it accepts.
