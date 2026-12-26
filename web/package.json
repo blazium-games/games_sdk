@@ -1,6 +1,6 @@
 {
   "name": "@blazium-games/web",
-  "version": "1.4.0",
+  "version": "1.4.2",
   "description": "Plain JavaScript and TypeScript SDK for Blazium web games with typed analytics, IndexedDB queueing, visibility sessions, consent and keepalive delivery.",
   "license": "MIT",
   "type": "module",

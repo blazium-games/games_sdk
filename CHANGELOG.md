@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Remote config and A/B tests. `BlaziumAPI_FetchRemoteConfig` asks for the settings of the game in the background, and `BlaziumAPI_RemoteConfig` returns them. The last answer is kept for a start without network. A player who agreed to analytics can be in an A/B test, and each event then names the test and the version by itself. The install id is not sent with the question.
 - Standalone mode sends bug reports. `BlaziumAPI_ReportBug` and `BlaziumAPI_ReportInGameBug` answered `standalone_unsupported` before. A signed-in player reports with their account, anybody else without one. Without a sign-in the report needs a build id (the argument, or `build_id` in `game.blaze`) and holds a picture of up to 2 MiB. The answer says whether the picture was sent. `BlaziumAPI_BugNotices` and `BlaziumAPI_AckBugNotices` work for a signed-in player.
 - Each batch of analytics events says when it is sent (`sent_at`), so the service can correct the times of a computer whose clock is wrong. Before this, every event of such a computer was refused. A clock that is set forward while the game runs no longer deletes the events that wait, and one that is set back no longer holds back the next send.
 - Linux: `libblazium_api.so` loads on systems with glibc 2.28 or newer, such as Ubuntu 20.04, Ubuntu 22.04 and Debian 12. Earlier releases needed glibc 2.38. The functions are the same.

@@ -122,3 +122,14 @@ S_API const char *S_CALLTYPE BlaziumAPI_SetConsent(const char *choices_json);
 S_API const char *S_CALLTYPE BlaziumAPI_FlushEvents();
 S_API const char *S_CALLTYPE BlaziumAPI_ResetInstallId();
 S_API const char *S_CALLTYPE BlaziumAPI_DeleteMyData();
+
+// ---- Remote config and A/B tests -----------------------------------------------------------------
+// FetchRemoteConfig asks for the settings in the background and returns at once. After the first
+// call the SDK asks again every five minutes. RemoteConfig returns what is known now:
+//   {"ok":true,"source":"none|stored|server","revision":1,"fetching":false,"error":"","version":"3",
+//    "channel":"stable","updated_at":1798070400,"experiments":{"test":"version"},"values":{...}}
+// "revision" goes up when something changed. The last answer is kept for a start without network.
+// It works without analytics consent, but then the player is in no A/B test. With consent, each
+// event names the test and the version by itself.
+S_API const char *S_CALLTYPE BlaziumAPI_FetchRemoteConfig();
+S_API const char *S_CALLTYPE BlaziumAPI_RemoteConfig();

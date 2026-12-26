@@ -1,5 +1,5 @@
 /*
- * Blazium web bridge SDK, version 1.4.0.
+ * Blazium web bridge SDK, version 1.4.2.
  *
  * Served by the play origin as /blazium-sdk.js and loaded early in <head>. It defines window.Blazium.
  * Plain ES2017, no inline script needed. Loading it twice is harmless.
@@ -12,7 +12,7 @@
   'use strict';
   if (!win || (win.Blazium && win.Blazium.__bridge)) return;
 
-  var VERSION = '1.4.0';
+  var VERSION = '1.4.2';
   var PROTO = '1.0';
   var SAPI = 'https://sapi.blazium.online';
   var MANIFEST = 'https://api.blazium.online/api/v1/runtime/games/';
@@ -716,6 +716,8 @@
       });
     } catch (e) { return fail('NETWORK', 'the request could not be sent', true); }
     var parsed = (await readJSON(res)).json;
+    // 404 is the bug reporter that the developer has not turned on. A play session that ended is 401.
+    if (res.status === 404 && method === 'bugs.report') return fail('FEATURE_OFF', isObj(parsed) && typeof parsed.error === 'string' ? parsed.error : 'bug reports are off for this game', false, { status: 404 });
     if (!res.ok) return tokenStatusFail(res.status, parsed);
     if (!isObj(parsed)) return fail('SERVER_ERROR', 'the play origin sent an unexpected reply', true);
     if (method === 'auth.logout') {
@@ -870,6 +872,9 @@
     os_version: '',
     config_version: '',
     test_version: '',
+    experiment_id: '',
+    experiment_variant: '',
+    experiments: {},
     endpoint: '',
     require_consent: false,
     debug_build: false,
@@ -910,6 +915,7 @@
   var launchTokenRetryAt = 0;
   var retryFailures = 0;
   var nextRetryAt = 0;
+  var reportingOff = false; // the service said 4033: no more events from this page
 
   function byteLen(text) {
     var s = str(text);
@@ -1156,7 +1162,7 @@
     return installId;
   }
   function startFlushTimer() {
-    if (flushTimer !== null || !consentAllowsTracking() || storageState === 'blocked') return;
+    if (reportingOff || flushTimer !== null || !consentAllowsTracking() || storageState === 'blocked') return;
     var interval = clampInt(analyticsCfg.flush_interval_ms, 1000, 3600000);
     flushTimer = win.setInterval(function () {
       if (memQueue.length > 0 && consentAllowsTracking()) flushAnalytics({ force: false }).then(noop, noop);
@@ -1220,6 +1226,23 @@
     memQueue = kept;
     memQueueBytes = bytes;
   }
+  // 4033: the project takes no reports, for example because its owner paused them. Asking again does
+  // not help, so the page drops what waits and stops. The next page load tries once more.
+  function reportingRefused(status, parsed) {
+    if (status !== 403 || !isObj(parsed) || !isObj(parsed.error) || Number(parsed.error.code) !== 4033) return false;
+    if (!reportingOff) warn('Analytics stops for this page. ' + (str(parsed.error.message) || 'Reporting is off for this project.'));
+    reportingOff = true;
+    stopFlushTimer();
+    memQueue = [];
+    memQueueBytes = 0;
+    launchRows = {};
+    if (storageState === 'available') idbClear('queue').then(noop, noop);
+    return true;
+  }
+  function reportingOffFail(parsed) {
+    var said = isObj(parsed) && isObj(parsed.error) ? str(parsed.error.message) : '';
+    return fail('FEATURE_OFF', said || 'reporting is off for this project', false, { status: 403, queued: 0 });
+  }
   function persistSessionMeta(ended) {
     if (storageState !== 'available' || !analyticsDb || !sessionId) return;
     var now = Date.now();
@@ -1267,7 +1290,7 @@
         sessionCount = Math.max(sessionCount, savedCount);
       }
       ensureSessionId();
-      if (consentState === 'denied') {
+      if (consentState === 'denied' || reportingOff) {
         await idbClear('queue');
         memQueue = [];
         memQueueBytes = 0;
@@ -1328,7 +1351,16 @@
       client_time: ct,
       anonymous: anon
     };
-    if (!anon && iid) ev.install_id = iid;
+    if (!anon && iid) {
+      ev.install_id = iid;
+      if (analyticsCfg.experiment_id && analyticsCfg.experiment_variant) {
+        ev.experiment_id = str(analyticsCfg.experiment_id).slice(0, 64);
+        ev.experiment_variant = str(analyticsCfg.experiment_variant).slice(0, 64);
+      }
+      if (isObj(analyticsCfg.experiments) && Object.keys(analyticsCfg.experiments).length > 0) {
+        ev.experiments = clone(analyticsCfg.experiments);
+      }
+    }
 
     var isLaunch = has(LAUNCH_EVENTS, name);
     if (!isLaunch) {
@@ -1385,6 +1417,15 @@
     if (analyticsCfg.debug_build) base.debug_build = true;
     if (analyticsCfg.editor_test) base.editor_test = true;
     if (analyticsCfg.config_version) base.config_version = str(analyticsCfg.config_version).slice(0, 64);
+    if (canPersistInstallId()) {
+      if (analyticsCfg.experiment_id && analyticsCfg.experiment_variant) {
+        base.experiment_id = str(analyticsCfg.experiment_id).slice(0, 64);
+        base.experiment_variant = str(analyticsCfg.experiment_variant).slice(0, 64);
+      }
+      if (isObj(analyticsCfg.experiments) && Object.keys(analyticsCfg.experiments).length > 0) {
+        base.experiments = clone(analyticsCfg.experiments);
+      }
+    }
     var baseBytes = byteLen(JSON.stringify(base));
     var used = baseBytes;
     for (var i = 0; i < records.length && out.length < ANALYTICS_MAX_BATCH_EVENTS; i++) {
@@ -1486,8 +1527,11 @@
       headers: headers,
       body: batch.body
     }).then(function (res) {
-      if (analyticsCfg.editor_test) {
-        readJSON(res).then(function (read) { explainTestBatch(batch, res.status, read.json); }).then(noop, noop);
+      if (analyticsCfg.editor_test || res.status === 403) {
+        readJSON(res).then(function (read) {
+          explainTestBatch(batch, res.status, read.json);
+          reportingRefused(res.status, read.json);
+        }).then(noop, noop);
       }
       return { sent: res && res.ok ? 1 : 0, accepted: res && res.ok ? 1 : 0, rejected: 0, queued: 0, storage_blocked: true };
     }, function () {
@@ -1501,6 +1545,7 @@
     if (!consentAllowsTracking()) {
       return ok({ queued: false, reason: consentState === 'denied' ? 'consent_denied' : 'consent_pending' });
     }
+    if (reportingOff) return ok({ queued: false, reason: 'reporting_off' });
     if (storageState === 'blocked') {
       sendDirectNoQueue(record).then(noop, noop);
       return ok({ event_id: record.event_id, session_id: record.payload.session_id, queued: false, direct: true, anonymous: true });
@@ -1579,8 +1624,11 @@
           p.then(function (res) {
             sentIds.forEach(function (id) { delete unloadInflightIds[id]; });
             if (res && res.ok) removeQueueIds(sentIds);
-            if (analyticsCfg.editor_test) {
-              return readJSON(res).then(function (read) { explainTestBatch(batch, res.status, read.json); }).then(noop, noop);
+            if (analyticsCfg.editor_test || res.status === 403) {
+              return readJSON(res).then(function (read) {
+                explainTestBatch(batch, res.status, read.json);
+                reportingRefused(res.status, read.json);
+              }).then(noop, noop);
             }
           }, function () {
             sentIds.forEach(function (id) { delete unloadInflightIds[id]; });
@@ -1685,6 +1733,7 @@
           nextRetryAt = Date.now() + wait;
           return fail(res.status === 429 ? 'RATE_LIMITED' : 'SERVER_ERROR', 'analytics delivery will retry later', true, { status: res.status, retry_after_ms: wait, queued: memQueue.length });
         }
+        if (reportingRefused(res.status, parsed)) return reportingOffFail(parsed);
         // 4xx client error: drop only the explicitly refused rows when partial rejection is returned.
         if (isObj(parsed) && Array.isArray(parsed.rejected) && parsed.rejected.length > 0) {
           var dropIds = [];
@@ -1819,6 +1868,7 @@
       }
       clean.push(row);
     }
+    if (reportingOff) return reportingOffFail(null);
     var envelope = { partial: true, events: clean };
     if (params.editor === true || analyticsCfg.editor) envelope.editor = true;
     if (params.debug_build === true || analyticsCfg.debug_build) envelope.debug_build = true;
@@ -1849,6 +1899,7 @@
     if (res.status === 429 || res.status >= 500) {
       return fail(res.status === 429 ? 'RATE_LIMITED' : 'SERVER_ERROR', 'launch events will retry later', true, { status: res.status });
     }
+    if (reportingRefused(res.status, parsed)) return reportingOffFail(parsed);
     var msg = isObj(parsed) && isObj(parsed.error) && typeof parsed.error.message === 'string'
       ? parsed.error.message
       : (isObj(parsed) && typeof parsed.error === 'string' ? parsed.error : 'launch events were refused');
@@ -1978,6 +2029,7 @@
           memQueue = [];
           memQueueBytes = 0;
           installId = '';
+          rcForgetPlayer();
           if (storageState === 'available') {
             await idbClear('queue');
             await deleteMeta('install_id');
@@ -2012,6 +2064,7 @@
         globalFields = {};
         playerGroup = '';
         consentState = 'denied';
+        rcForgetPlayer();
         if (win.blaziumErrorReports) win.blaziumErrorReports.off();
         if (storageState === 'available') {
           await idbClear('queue');
@@ -2191,11 +2244,57 @@
     etag: '',
     channel: 'stable',
     values: {},
+    experiment_id: '',
+    experiment_variant: '',
+    experiments: {},
     updated_at: 0,
     cached: false
   };
   var rcInflight = null;
   var rcTimer = null;
+
+  function rcClearExperiments() {
+    rcState.experiment_id = '';
+    rcState.experiment_variant = '';
+    rcState.experiments = {};
+    analyticsCfg.experiment_id = '';
+    analyticsCfg.experiment_variant = '';
+    analyticsCfg.experiments = {};
+  }
+
+  function rcNormalizeExperiments(data) {
+    var map = {};
+    if (isObj(data)) {
+      if (Array.isArray(data.experiments)) {
+        for (var i = 0; i < data.experiments.length && Object.keys(map).length < 5; i++) {
+          var item = data.experiments[i];
+          if (!isObj(item)) continue;
+          var eid = str(item.experiment_id).trim().slice(0, 64);
+          var evar = str(item.experiment_variant).trim().slice(0, 64);
+          if (eid && evar) map[eid] = evar;
+        }
+      } else if (isObj(data.experiments)) {
+        var keys = Object.keys(data.experiments).sort();
+        for (var ki = 0; ki < keys.length && Object.keys(map).length < 5; ki++) {
+          var k = str(keys[ki]).trim().slice(0, 64);
+          var v = str(data.experiments[keys[ki]]).trim().slice(0, 64);
+          if (k && v) map[k] = v;
+        }
+      }
+      var primaryId = str(data.experiment_id).trim().slice(0, 64);
+      var primaryVar = str(data.experiment_variant).trim().slice(0, 64);
+      if (primaryId && primaryVar && !has(map, primaryId) && Object.keys(map).length < 5) {
+        map[primaryId] = primaryVar;
+      }
+      if ((!primaryId || !primaryVar) && Object.keys(map).length > 0) {
+        var firstKey = Object.keys(map).sort()[0];
+        primaryId = firstKey;
+        primaryVar = map[firstKey];
+      }
+      return { experiment_id: primaryId, experiment_variant: primaryVar, experiments: map };
+    }
+    return { experiment_id: '', experiment_variant: '', experiments: {} };
+  }
 
   function rcAppId() { return str(rcCfg.app_id || analyticsAppId() || gameUid()).trim(); }
   function rcBuildId() { return str(rcCfg.build_id || analyticsBuildId() || 'web').trim(); }
@@ -2205,7 +2304,7 @@
   function rcLoadCache(appId) {
     if (!appId) return false;
     if (rcState.loaded_for === appId) return rcState.cached;
-    rcState = { loaded_for: appId, version: '', etag: '', channel: rcCfg.channel || 'stable', values: {}, updated_at: 0, cached: false };
+    rcState = { loaded_for: appId, version: '', etag: '', channel: rcCfg.channel || 'stable', values: {}, experiment_id: '', experiment_variant: '', experiments: {}, updated_at: 0, cached: false };
     try {
       if (!win.localStorage || typeof win.localStorage.getItem !== 'function') return false;
       var raw = win.localStorage.getItem(rcStorageKey(appId));
@@ -2221,6 +2320,21 @@
       if (rcState.version && !analyticsCfg.config_version) {
         analyticsCfg.config_version = rcState.version;
       }
+      if (parsed.experiment_id && !canPersistInstallId()) {
+        // The storage may not be open yet. Without the tag the server answers in full,
+        // and the names of the tests come back with it.
+        rcState.etag = '';
+        if (!consentAllowsTracking()) rcState.values = {};
+      }
+      if (canPersistInstallId()) {
+        var cachedExp = rcNormalizeExperiments(parsed);
+        rcState.experiment_id = cachedExp.experiment_id;
+        rcState.experiment_variant = cachedExp.experiment_variant;
+        rcState.experiments = cachedExp.experiments;
+        analyticsCfg.experiment_id = cachedExp.experiment_id;
+        analyticsCfg.experiment_variant = cachedExp.experiment_variant;
+        analyticsCfg.experiments = clone(cachedExp.experiments);
+      }
       return true;
     } catch (e) {
       return false;
@@ -2231,25 +2345,43 @@
     if (!appId) return;
     try {
       if (!win.localStorage || typeof win.localStorage.setItem !== 'function') return;
-      win.localStorage.setItem(rcStorageKey(appId), JSON.stringify({
+      var payload = {
         version: rcState.version,
         etag: rcState.etag,
         channel: rcState.channel,
         values: rcState.values,
         updated_at: rcState.updated_at
-      }));
+      };
+      if (canPersistInstallId() && rcState.experiment_id && rcState.experiment_variant) {
+        payload.experiment_id = rcState.experiment_id;
+        payload.experiment_variant = rcState.experiment_variant;
+        payload.experiments = rcState.experiments;
+      }
+      win.localStorage.setItem(rcStorageKey(appId), JSON.stringify(payload));
     } catch (e) { /* storage may be blocked in sandboxed frames */ }
   }
 
   function rcClearCache(appId) {
-    rcState = { loaded_for: appId || '', version: '', etag: '', channel: rcCfg.channel || 'stable', values: {}, updated_at: 0, cached: false };
+    rcState = { loaded_for: appId || '', version: '', etag: '', channel: rcCfg.channel || 'stable', values: {}, experiment_id: '', experiment_variant: '', experiments: {}, updated_at: 0, cached: false };
     analyticsCfg.config_version = '';
+    rcClearExperiments();
     if (!appId) return;
     try {
       if (win.localStorage && typeof win.localStorage.removeItem === 'function') {
         win.localStorage.removeItem(rcStorageKey(appId));
       }
     } catch (e) { /* ignore */ }
+  }
+
+  // A player who says no to analytics gets the normal values again, not those of a test.
+  function rcForgetPlayer() {
+    var appId = rcAppId();
+    var cached = rcLoadCache(appId);
+    rcClearExperiments();
+    if (!appId || (!cached && !rcInflight)) return;
+    rcClearCache(appId);
+    var again = function () { return refreshRemoteConfig({ force: true }); };
+    (rcInflight ? rcInflight.then(again, again) : again()).then(noop, noop);
   }
 
   function rcStopTimer() {
@@ -2342,25 +2474,53 @@
       if (!isObj(data) || !isObj(data.values)) {
         return ok({ version: rcState.version, channel: rcState.channel, values: clone(rcState.values), cached: rcState.cached });
       }
+      if (rk && !canPersistInstallId()) {
+        // The player said no while this answer was on its way.
+        return ok({ version: rcState.version, channel: rcState.channel, values: clone(rcState.values), cached: rcState.cached });
+      }
       var nextValues = clone(data.values);
       var nextVersion = str(data.version).trim();
       var nextChannel = str(data.channel || channel).trim() || 'stable';
       var nextEtag = headerOf(res, 'etag').trim();
+      var allowExperiments = canPersistInstallId() && !!rk;
+      var nextExp = allowExperiments ? rcNormalizeExperiments(data) : { experiment_id: '', experiment_variant: '', experiments: {} };
       var prevJson = JSON.stringify(rcState.values);
       var nextJson = JSON.stringify(nextValues);
-      var changed = prevJson !== nextJson || rcState.version !== nextVersion;
+      var changed = prevJson !== nextJson || rcState.version !== nextVersion || rcState.experiment_id !== nextExp.experiment_id || rcState.experiment_variant !== nextExp.experiment_variant;
       rcState.values = nextValues;
       rcState.version = nextVersion;
       rcState.channel = nextChannel;
+      rcState.experiment_id = nextExp.experiment_id;
+      rcState.experiment_variant = nextExp.experiment_variant;
+      rcState.experiments = nextExp.experiments;
       if (nextEtag) rcState.etag = nextEtag;
       rcState.updated_at = Date.now();
       rcState.cached = true;
       if (nextVersion) analyticsCfg.config_version = nextVersion;
+      analyticsCfg.experiment_id = nextExp.experiment_id;
+      analyticsCfg.experiment_variant = nextExp.experiment_variant;
+      analyticsCfg.experiments = clone(nextExp.experiments);
       rcSaveCache(appId);
       if (changed) {
-        emit('config.updated', { version: rcState.version, channel: rcState.channel, values: clone(rcState.values) });
+        emit('config.updated', {
+          version: rcState.version,
+          channel: rcState.channel,
+          values: clone(rcState.values),
+          experiment_id: rcState.experiment_id,
+          experiment_variant: rcState.experiment_variant,
+          experiments: clone(rcState.experiments)
+        });
       }
-      return ok({ version: rcState.version, channel: rcState.channel, values: clone(rcState.values), changed: changed, cached: true });
+      return ok({
+        version: rcState.version,
+        channel: rcState.channel,
+        values: clone(rcState.values),
+        experiment_id: rcState.experiment_id,
+        experiment_variant: rcState.experiment_variant,
+        experiments: clone(rcState.experiments),
+        changed: changed,
+        cached: true
+      });
     })();
     rcInflight = p;
     try { return await p; } finally { if (rcInflight === p) rcInflight = null; }
@@ -2435,7 +2595,29 @@
       case 'getJson':
         return ok({ value: rcTypedValue('json', params.key, params.default === undefined ? {} : params.default), version: rcState.version });
       case 'getAll':
-        return ok({ version: rcState.version, channel: rcState.channel, values: clone(rcState.values), cached: rcState.cached });
+        return ok({
+          version: rcState.version,
+          channel: rcState.channel,
+          values: clone(rcState.values),
+          experiment_id: rcState.experiment_id,
+          experiment_variant: rcState.experiment_variant,
+          experiments: clone(rcState.experiments),
+          cached: rcState.cached
+        });
+      case 'getExperiment': {
+        var wantExp = str(params.experiment_id || params.id).trim();
+        var activeMap = canPersistInstallId() ? rcState.experiments : {};
+        var assigned = wantExp ? (has(activeMap, wantExp) ? activeMap[wantExp] : '') : (canPersistInstallId() ? rcState.experiment_variant : '');
+        return ok({ experiment_id: wantExp || (assigned ? rcState.experiment_id : ''), variant: assigned });
+      }
+      case 'getExperiments': {
+        var allowedExp = canPersistInstallId();
+        return ok({
+          experiment_id: allowedExp ? rcState.experiment_id : '',
+          experiment_variant: allowedExp ? rcState.experiment_variant : '',
+          experiments: allowedExp ? clone(rcState.experiments) : {}
+        });
+      }
       case 'clearCache':
         rcStopTimer();
         rcClearCache(appId);
