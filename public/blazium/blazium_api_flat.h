@@ -74,6 +74,15 @@ S_API const char *S_CALLTYPE BlaziumAPI_GetSteamId();
 S_API const char *S_CALLTYPE BlaziumAPI_GetSteamExpires();
 S_API const char *S_CALLTYPE BlaziumAPI_ReportBug(const char *message, const char *client_version, const char *os_name, const char *arch, const char *log_text);
 S_API const char *S_CALLTYPE BlaziumAPI_ReportInGameBug(const char *message, const char *client_version, const char *os_name, const char *arch, const char *log_text, const char *build_id, const char *screenshot_path);
+// Standalone games only. Keeps a report that BlaziumAPI_ReportInGameBug could not send
+// ("service_unavailable"), so the player does not have to write it again. Up to five reports wait for up to
+// seven days, with a picture of up to 2 MiB, and BlaziumAPI_RunCallbacks sends them: at the next start, after
+// a sign-in and after a report that arrived. A report goes only with the account that wrote it.
+// {"ok":true,"saved":true,"waiting":1,"screenshot_saved":true} or {"ok":false,"code":"too_many_saved",...}.
+S_API const char *S_CALLTYPE BlaziumAPI_SaveBugReport(const char *message, const char *client_version, const char *os_name, const char *arch, const char *log_text, const char *build_id, const char *screenshot_path);
+// {"ok":true,"waiting":1}
+S_API const char *S_CALLTYPE BlaziumAPI_SavedBugReports();
+S_API const char *S_CALLTYPE BlaziumAPI_ClearSavedBugReports();
 S_API const char *S_CALLTYPE BlaziumAPI_BugNotices();
 S_API const char *S_CALLTYPE BlaziumAPI_AckBugNotices(const char *uids_json);
 // Edition and DLC ownership come from blazium_ownership_verify's statement fields
