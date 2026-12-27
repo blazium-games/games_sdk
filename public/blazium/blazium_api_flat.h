@@ -32,10 +32,11 @@ S_API const char *S_CALLTYPE BlaziumAPI_LobbyStatus(const char *lobby_id);
 S_API const char *S_CALLTYPE BlaziumAPI_FetchIce(const char *session_id);
 S_API const char *S_CALLTYPE BlaziumAPI_LobbySeat();
 S_API const char *S_CALLTYPE BlaziumAPI_LeaveLobby();
-// Asks the host for a short-lived token for this game. audience is "sapi" (Scripted API) or "lobby".
+// Asks the host for a short-lived token for this game. audience is "sapi" (Scripted API), "lobby",
+// "events" (analytics and settings) or, only in standalone mode, "server" (your dedicated server checks it).
 // Returns {"ok":true,"token":"...","audience":"sapi","game_uid":"...","expires_at":"<RFC3339>","expires_in":<seconds>}
 // or {"ok":false,"code":"...","error":"..."}. The SDK never mints a token; the host asks blazium.games. A token is
-// reused until a minute before it expires. Send it as "Authorization: Bearer <token>" and treat it as a secret.
+// reused until a minute before it expires; only a "server" token is new each time, because it works once. Send it as "Authorization: Bearer <token>" and treat it as a secret.
 // Codes: bad_audience, not_logged_on, no_host, host_too_old, server_mode, user_changed, or the host's own refusal.
 S_API const char *S_CALLTYPE BlaziumAPI_RequestToken(const char *audience);
 // Drops every cached token, so the next BlaziumAPI_RequestToken asks again (use it after a 401).
@@ -140,5 +141,8 @@ S_API const char *S_CALLTYPE BlaziumAPI_DeleteMyData();
 // "revision" goes up when something changed. The last answer is kept for a start without network.
 // It works without analytics consent, but then the player is in no A/B test. With consent, each
 // event names the test and the version by itself.
+// A developer can give a group of players other settings. When the game has such settings, the SDK asks
+// with a short-lived "events" token of the signed-in player, but only after consent to usage events.
+// These values are never saved. They end when the player signs out or says no.
 S_API const char *S_CALLTYPE BlaziumAPI_FetchRemoteConfig();
 S_API const char *S_CALLTYPE BlaziumAPI_RemoteConfig();

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Settings and A/B tests for a group of players. When the service says that a game has them, `BlaziumAPI_FetchRemoteConfig` asks with a short-lived `events` token of the signed-in player. It does so only for a player who agreed to usage events. The values of a group are never saved, and they end after a sign-out, another sign-in or a no. An older launcher cannot give this token; the game then keeps the normal values.
+- `BlaziumAPI_RequestToken` accepts `events`.
+- `BlaziumAPI_RequestToken("server")` returns a new token each time. A dedicated server accepts a token once, and the same one came back until a minute before it expired (about nine minutes), so a player who joined a second server in that time was refused.
 - A refused bug report stays refused in standalone mode. Only a player who does not have the game (code 4076) still reports without the account. Before this, every refusal of a signed-in report sent it again without the account. When the sign-in has ended, the answer is `not_logged_on` and nothing is sent; another call sends the report without an account.
 - The same report sent again keeps its id until it arrives, so a player who presses send twice makes one ticket.
 - Bug reports can wait for a connection. `BlaziumAPI_SaveBugReport` keeps a report that could not be sent, and `BlaziumAPI_RunCallbacks` sends it at the next start, after a sign-in, or after a report that arrived. At most five wait, for at most seven days, with a picture of up to 2 MiB. The file holds no token and no account id, and a player's report goes only with that player's account. `BlaziumAPI_SavedBugReports` counts them and `BlaziumAPI_ClearSavedBugReports` deletes them. Standalone games only.

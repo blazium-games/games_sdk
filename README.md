@@ -91,7 +91,7 @@ With `"mode": "standalone"`, `BlaziumAPI_InitEx` does not look for a host. It re
 
 ## Tokens for the Scripted API and lobbies
 
-The SDK never creates a token. The host keeps the player's login JWT, and `RequestToken` asks it for a short-lived token bound to this game and to one audience: `sapi` for the Scripted API or `lobby` for lobbies.
+The SDK never creates a token. The host keeps the player's login JWT, and `RequestToken` asks it for a short-lived token bound to this game and to one audience: `sapi` for the Scripted API, `lobby` for lobbies, `events` for analytics and settings, or `server` for your dedicated server (only in standalone mode).
 
 ```cpp
 const char *reply = BlaziumUser()->RequestToken("sapi");   // or BlaziumAPI_RequestToken("sapi")
