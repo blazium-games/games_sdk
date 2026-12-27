@@ -146,3 +146,17 @@ S_API const char *S_CALLTYPE BlaziumAPI_DeleteMyData();
 // These values are never saved. They end when the player signs out or says no.
 S_API const char *S_CALLTYPE BlaziumAPI_FetchRemoteConfig();
 S_API const char *S_CALLTYPE BlaziumAPI_RemoteConfig();
+
+// ---- Play sessions and the picture of a bug report --------------------------------------------------
+// Appended at the end. An older library does not have these three functions.
+// SetConsentForText is SetConsent for a window that shows words approved by Blazium. text is the number of
+// those words, and choices_json must name "usage". Only a yes to text 2 or a later one lets the service keep
+// a record of each play session. SetConsent never does that, because nobody knows which words the player read.
+// A new yes ends the running session and starts another one. When no session runs, call StartSession.
+S_API const char *S_CALLTYPE BlaziumAPI_SetConsentForText(const char *choices_json, int32_t text);
+// The scene or level the player is in, up to 255 bytes. NULL or "" clears it. An agreed play session tells it
+// to the service once a minute. Call it after Init and whenever the scene changes. It sends no event.
+S_API const char *S_CALLTYPE BlaziumAPI_SetScene(const char *scene_name);
+// The folder where this game keeps the player's files, as an absolute path. A launcher takes the picture of
+// ReportInGameBug only from this folder or from the temporary folder. A standalone game does not need it.
+S_API const char *S_CALLTYPE BlaziumAPI_SetUserDir(const char *path);

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Play sessions for games on Windows and Linux. `BlaziumAPI_SetConsentForText` takes the player's answer and the number of the words that the player read. After a yes to text 2, the service keeps a record of each play session, and the SDK sends a sign of life once a minute with the scene from `BlaziumAPI_SetScene`. `BlaziumAPI_SetConsent` works as before and is never a yes to play sessions.
+- A bug report names the play session only when the player said yes to usage events, and says so with `session_agreed`. Before this, a game without the launcher also named it in three cases: the game never asked, the player said no while the session was running, or the player agreed to script errors only.
+- A bug report through the launcher keeps its id until it arrives, so a player who presses send twice makes one ticket. This needs a launcher that knows the id.
+- `BlaziumAPI_SetUserDir` tells the launcher where the game keeps the player's files. A newer launcher takes the picture of a bug report only from there or from the temporary folder.
+- `BlaziumAPI_ResetInstallId`, `BlaziumAPI_DeleteMyData` and a no also end the session id, so it does not tie an old install id to a new one.
 - Settings and A/B tests for a group of players. When the service says that a game has them, `BlaziumAPI_FetchRemoteConfig` asks with a short-lived `events` token of the signed-in player. It does so only for a player who agreed to usage events. The values of a group are never saved, and they end after a sign-out, another sign-in or a no. An older launcher cannot give this token; the game then keeps the normal values.
 - `BlaziumAPI_RequestToken` accepts `events`.
 - `BlaziumAPI_RequestToken("server")` returns a new token each time. A dedicated server accepts a token once, and the same one came back until a minute before it expired (about nine minutes), so a player who joined a second server in that time was refused.
