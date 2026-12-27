@@ -102,6 +102,8 @@ var analytics = {
   setPlayerGroup: function (group) { return call('analytics.setPlayerGroup', { group: group || '' }); },
   startSession: function (opts) { return call('analytics.startSession', opts || {}); },
   endSession: function (opts) { return call('analytics.endSession', opts || {}); },
+  setConsentFromWindow: function (choice) { return call('analytics.setConsentFromWindow', choice); },
+  setScene: function (scene) { return call('analytics.setScene', { scene: scene }); },
   setConsent: function (choice) { return call('analytics.setConsent', typeof choice === 'boolean' ? { analytics: choice } : choice); },
   flush: function (opts) { return call('analytics.flush', opts || {}); },
   resetInstallId: function () { return call('analytics.resetInstallId', {}); },

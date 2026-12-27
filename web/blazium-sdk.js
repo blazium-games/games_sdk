@@ -1,5 +1,5 @@
 /*
- * Blazium web bridge SDK, version 1.4.2.
+ * Blazium web bridge SDK, version 1.6.1.
  *
  * Served by the play origin as /blazium-sdk.js and loaded early in <head>. It defines window.Blazium.
  * Plain ES2017, no inline script needed. Loading it twice is harmless.
@@ -12,7 +12,7 @@
   'use strict';
   if (!win || (win.Blazium && win.Blazium.__bridge)) return;
 
-  var VERSION = '1.4.2';
+  var VERSION = '1.6.1';
   var PROTO = '1.0';
   var SAPI = 'https://sapi.blazium.online';
   var MANIFEST = 'https://api.blazium.online/api/v1/runtime/games/';
@@ -274,6 +274,7 @@
     p.resolve(fail(has(known, str(e.code)) ? e.code : 'SERVER_ERROR', str(e.message) || 'the host refused the request', !!e.retryable, isObj(e.details) ? e.details : {}));
   }
   function resetAuthCaches() {
+    cancelPlay();
     epoch++;
     tokens = { sapi: null, lobby: null };
     launchRows = {};
@@ -281,6 +282,7 @@
     tokenInflight = {};
     iceCache = {};
     closeLobby();
+    rcLoginChanged();
   }
   function onHostEvent(name, data) {
     if (name === 'auth.upgrade') {
@@ -1018,6 +1020,10 @@
     if (isHex32(sessionId)) return sessionId;
     return readSessionMeta();
   }
+  // The session number for uses outside the game's own events. Only a yes of the player counts, not a game that never asked.
+  function getAgreedSessionId() {
+    return consentState === 'granted' ? getAnalyticsSessionId() : '';
+  }
   function analyticsMetaKey(suffix) {
     return (analyticsAppId() || 'default') + ':' + suffix;
   }
@@ -1231,6 +1237,7 @@
   function reportingRefused(status, parsed) {
     if (status !== 403 || !isObj(parsed) || !isObj(parsed.error) || Number(parsed.error.code) !== 4033) return false;
     if (!reportingOff) warn('Analytics stops for this page. ' + (str(parsed.error.message) || 'Reporting is off for this project.'));
+    cancelPlay();
     reportingOff = true;
     stopFlushTimer();
     memQueue = [];
@@ -1243,10 +1250,255 @@
     var said = isObj(parsed) && isObj(parsed.error) ? str(parsed.error.message) : '';
     return fail('FEATURE_OFF', said || 'reporting is off for this project', false, { status: 403, queued: 0 });
   }
+  // Only the window whose usage text names play sessions may enter this path.
+  // A saved analytics answer alone must never upgrade events from an earlier run.
+  var play = null;
+  // A grant belongs to one app and one exact version of the usage text.
+  // Store the version on the same IndexedDB row as the decision. Legacy SDKs
+  // can still read the string and their plain writes remove the extra field.
+  var consentApp = '';
+  function consentText() {
+    return consentState === 'granted' && consentApp && consentApp === analyticsAppId() ? 2 : 0;
+  }
+  async function resumePlay(revision, scene) {
+    if (revision !== playRevision || consentText() !== 2 || !sessionsAvailable() || !canPersistInstallId()) return;
+    listenForWithdrawal();
+    if (!play && !playOpening) playOpening = openPlay(revision, scene);
+    if (playOpening) {
+      var opening = playOpening;
+      try { await opening; } finally { if (opening === playOpening) playOpening = null; }
+    }
+  }
+  var playRevision = 0;
+  var playOpening = null;
+  var playScene = '';
+  var lastPageRun = '';
+  var withdrawalChannel;
+  function listenForWithdrawal() {
+    if (!win.BroadcastChannel || !analyticsAppId()) return;
+    try {
+      var channel = analyticsMetaKey('play_withdrawal');
+      if (withdrawalChannel && withdrawalChannel.name === channel) return;
+      if (withdrawalChannel) withdrawalChannel.close();
+      withdrawalChannel = new win.BroadcastChannel(channel);
+      withdrawalChannel.onmessage = function (event) {
+        if (event.data === 'withdraw') {
+          cancelPlay();
+          consentApp = '';
+          consentState = 'denied';
+          installId = '';
+          memQueue = [];
+          memQueueBytes = 0;
+          stopFlushTimer();
+        }
+      };
+    } catch (e) { /* local withdrawal still works without shared storage */ }
+  }
+  function broadcastWithdrawal() {
+    listenForWithdrawal();
+    try { if (withdrawalChannel) withdrawalChannel.postMessage('withdraw'); } catch (e) { /* local denial still applies */ }
+  }
+  function sessionScene(value) {
+    return typeof value === 'string' ? value.trim().slice(0, 255) : '';
+  }
+  function sessionsAvailable() {
+    // The play host supplies one policy decision, never a student's status.
+    // An old host, a private share or a failed lookup has no permission.
+    return meta('blazium-play-sessions') === '1' &&
+      !!analyticsAppId() && !!analyticsBuildId() &&
+      (!hostUid() || analyticsAppId() === hostUid()) &&
+      analyticsBuildId() === meta('blazium-build-id') &&
+      !reportingOff && !analyticsCfg.editor && !analyticsCfg.editor_test &&
+      !analyticsCfg.debug_build && !str(analyticsCfg.endpoint).trim() &&
+      !(init && init.game && (init.game.school_project || init.game.class_project)) &&
+      !(init && init.player && (init.player.child_account || init.player.child_session));
+  }
+  function eligibleWindow(p) {
+    // Only an explicit choice on the window with the approved session wording.
+    return p.text_version === 2 && p.usage === true && sessionsAvailable() &&
+      (!has(p, 'school_project') || p.school_project === false) &&
+      (!has(p, 'child_account') || p.child_account === false) &&
+      !p.class_project && !p.child_session;
+  }
+  function playKey(id) { return 'play_session:' + id; }
+  function releasePlay() {
+    if (!play) return;
+    win.clearInterval(play.timer);
+    deleteMeta(playKey(play.id)).then(noop, noop);
+    play.release();
+    play = null;
+    playScene = '';
+  }
+  function cancelPlay() {
+    playRevision++;
+    playOpening = null;
+    try { win.sessionStorage.removeItem(analyticsMetaKey('page_run')); } catch (e) { /* no tab storage */ }
+    if (play) {
+      sessionActive = false;
+      sessionVisibleSince = sessionHiddenAt = 0;
+      releasePlay();
+    }
+    removeQueueIds(memQueue.filter(agreedRow).map(function (row) { return row.event_id; }));
+  }
+  async function forgetPlays() {
+    var prefix = analyticsMetaKey(playKey(''));
+    var metaRows = await idbGetAll('meta');
+    for (var i = 0; i < metaRows.length; i++) {
+      if (str(metaRows[i].key).indexOf(prefix) === 0) await idbDelete('meta', metaRows[i].key);
+    }
+  }
+  // A lock lives for the life of a document, including a hidden tab. The
+  // browser releases it after a crash. Never end a sibling's play on startup.
+  function claimRun(id) {
+    return new Promise(function (resolve) {
+      try {
+        nav.locks.request(analyticsMetaKey(playKey(id)), { ifAvailable: true }, function (lock) {
+          if (!lock) { resolve(null); return; }
+          return new Promise(function (release) { resolve(release); });
+        }).catch(function () { resolve(null); });
+      } catch (e) { resolve(null); }
+    });
+  }
+  function agreedRow(row) { return !!row && row.agreed === true; }
+  function playRecord(event, fields, id, clientTime, endId) {
+    if (playScene && !fields.ending) fields.properties = { scene: playScene };
+    var record = buildEventRecord(event, fields, { session_id: id, client_time: clientTime });
+    if (record && record.payload.install_id) {
+      // A second tab recovering stale metadata must reuse the same delivery
+      // ID as the original end. The service deduplicates by event ID.
+      if (event === 'session_end' && isHex32(endId)) record.event_id = record.payload.event_id = endId;
+      record.agreed = true;
+      record.build_id = analyticsBuildId();
+    }
+    return record;
+  }
+  async function recoverPlays(revision, hasLocks, previous, ended) {
+    var prefix = analyticsMetaKey(playKey(''));
+    var metaRows = await idbGetAll('meta');
+    var queued = await idbGetAll('queue');
+    var pending = new Map();
+    metaRows.forEach(function (m) {
+      if (str(m.key).indexOf(prefix) === 0 && isObj(m.value)) pending.set(m.value.session_id, []);
+    });
+    queued.forEach(function (r) {
+      if (!agreedRow(r) || r.app_id !== analyticsAppId() || !isObj(r.payload)) return;
+      if (r.queued_at < Date.now() - analyticsCfg.max_queue_age_ms || r.payload.install_id !== installId) {
+        idbDelete('queue', r.event_id).then(noop, noop);
+        return;
+      }
+      if (r.build_id !== analyticsBuildId()) return;
+      var id = r.payload.session_id;
+      if (!pending.has(id)) pending.set(id, []);
+      pending.get(id).push(r);
+    });
+    for (var entry of pending) {
+      var id = entry[0];
+      if (revision !== playRevision) return;
+      if (!isHex32(id)) continue;
+      // Without Web Locks only a reload of our own tab proves the old
+      // document is gone. Never mistake a suspended tab for a closed one.
+      if (!hasLocks && id !== previous) continue;
+      var release = hasLocks ? await claimRun(id) : noop;
+      if (!release) continue;
+      try {
+        var prev = await loadMeta(playKey(id));
+        if (revision !== playRevision) return;
+        // Restore only this run's original consented records, with the original
+        // event IDs. Never copy an arriving player's proof onto a saved start.
+        entry[1].sort(function (a, b) { return a.queued_at - b.queued_at; }).forEach(function (row) {
+          if (memQueue.some(function (q) { return q.event_id === row.event_id; })) return;
+          memQueue.push(row);
+          memQueueBytes += row.bytes;
+        });
+        if (!prev) continue;
+        if (prev.install_id !== installId || prev.last_active_ms < Date.now() - analyticsCfg.max_queue_age_ms) {
+          await deleteMeta(playKey(id));
+          continue;
+        }
+        if (prev.build_id !== analyticsBuildId()) continue;
+        // IndexedDB work started during pagehide can be abandoned. A synchronous
+        // marker in this tab or an existing queued end wins over stale state.
+        if (ended === id || entry[1].some(function (r) { return r.payload.event === 'session_end'; })) {
+          await deleteMeta(playKey(id));
+          continue;
+        }
+        var at = Math.min(Date.now(), prev.last_active_ms);
+        var secs = clampInt(Math.round(prev.visible_ms / 1000), 0, 86400);
+        enqueueRecord(playRecord('session_end', { seconds: secs, ending: 'recovered' }, id, Math.floor(at / 1000), prev.end_id));
+        await deleteMeta(playKey(id));
+      } finally { release(); }
+    }
+    enforceQueueBounds();
+  }
+  async function openPlay(revision, scene) {
+    var hasLocks = false;
+    try { hasLocks = nav && nav.locks && typeof nav.locks.request === 'function'; } catch (e) { /* sandbox */ }
+    var sid = ensureSessionId();
+    var previous = '';
+    try { previous = win.sessionStorage.getItem(analyticsMetaKey('page_run')); } catch (e) { /* storage may be disabled */ }
+    var ended = '';
+    if (previous && previous.indexOf('ended:') === 0) ended = previous = previous.slice(6);
+    // Each document owns one run. A page ID is shared with its game, but a
+    // reload or duplicate tab must never continue the first document's run.
+    if (sessionActive || sid === previous || sid === lastPageRun || await loadMeta(playKey(sid))) {
+      sid = distinctHex32(installId, sid);
+    }
+    var release = hasLocks ? await claimRun(sid) : noop;
+    if (!release) {
+      sid = distinctHex32(installId, sid);
+      release = await claimRun(sid);
+    }
+    if (!release) return;
+    var navigation = win.performance && win.performance.getEntriesByType && win.performance.getEntriesByType('navigation')[0];
+    await recoverPlays(revision, hasLocks, navigation && navigation.type === 'reload' ? previous : '', ended);
+    if (revision !== playRevision || !canPersistInstallId()) { release(); return; }
+    if (sessionActive) endAnalyticsSession({});
+    lastPageRun = sid;
+    try { win.sessionStorage.setItem(analyticsMetaKey('page_run'), sid); } catch (e) { /* no per-tab storage */ }
+    playScene = sessionScene(scene);
+    play = { id: sid, endId: distinctHex32(sid, installId), release: release, timer: win.setInterval(function () {
+      if (!play || !sessionActive || !sessionVisibleSince || !canPersistInstallId()) return;
+      if (doc && (doc.hidden === true || doc.visibilityState === 'hidden')) return;
+      persistSessionMeta(false);
+      // A heartbeat only updates an existing session. Never persist or retry
+      // it, or include installation and experiment data in the request.
+      if (reportingOff || !consentAllowsTracking()) return;
+      var fields = playScene ? { properties: { scene: playScene } } : {};
+      var beat = buildEventRecord('session_alive', fields, { session_id: sessionId, anonymous: true });
+      if (beat) {
+        beat.agreed = true;
+        sendDirectNoQueue(beat).then(noop, noop);
+      }
+    }, 60000) };
+    startAnalyticsSession({ session_id: sid });
+    flushAnalytics({ force: false }).then(noop, noop);
+  }
+  async function consentFromWindow(params) {
+    var yes = eligibleWindow(params);
+    var revision = playRevision;
+    if (!yes && params.usage !== false) {
+      cancelPlay();
+      return ok({ consent: consentState, sessions_agreed: false, session_id: '' });
+    }
+    if (yes) listenForWithdrawal();
+    // Only this private call site can supply a versioned choice. In particular
+    // no field of a public setConsent payload can opt a player in.
+    await analyticsDispatch('setConsent', { analytics: yes }, yes ? { revision: revision, scene: params.scene } : null);
+    if (yes && play && has(params, 'scene')) playScene = sessionScene(params.scene);
+    return ok({ consent: consentState, sessions_agreed: !!play, session_id: play ? play.id : '' });
+  }
+
   function persistSessionMeta(ended) {
     if (storageState !== 'available' || !analyticsDb || !sessionId) return;
     var now = Date.now();
     var vis = sessionVisibleMs + (sessionVisibleSince > 0 ? Math.max(0, now - sessionVisibleSince) : 0);
+    if (play) {
+      if (!ended) saveMeta(playKey(play.id), {
+        session_id: play.id, end_id: play.endId, build_id: analyticsBuildId(), install_id: installId,
+        last_active_ms: now, visible_ms: vis
+      }).then(noop, noop);
+      return;
+    }
     saveMeta('active_session', {
       session_id: sessionId,
       started_at_ms: sessionStartedAt || now,
@@ -1269,9 +1521,15 @@
         ensureSessionId();
         return;
       }
-      var savedConsent = await loadMeta('consent');
-      if (savedConsent === 'granted' || savedConsent === 'denied') {
-        if (consentState === 'unknown') consentState = savedConsent;
+      var app = analyticsAppId();
+      var saved = await idbGet('meta', analyticsMetaKey('consent'));
+      if (app === analyticsAppId() && consentState === 'unknown' && saved &&
+          (saved.value === 'granted' || saved.value === 'denied')) {
+        consentState = saved.value;
+        if (saved.value === 'granted' && saved.consent_text === 2) {
+          consentApp = app;
+          listenForWithdrawal();
+        }
       }
       var savedId = await loadMeta('install_id');
       if (isHex32(savedId) && canPersistInstallId()) {
@@ -1304,6 +1562,7 @@
       for (var j = 0; j < rows.length; j++) {
         var r = rows[j];
         if (!r || !r.event_id || !isObj(r.payload) || existing[r.event_id]) continue;
+        if (agreedRow(r)) continue; // Replay only after validating the versioned grant.
         if (r.app_id && analyticsAppId() && r.app_id !== analyticsAppId()) continue;
         prefix.push({
           event_id: r.event_id,
@@ -1362,7 +1621,7 @@
       }
     }
 
-    var isLaunch = has(LAUNCH_EVENTS, name);
+    var isLaunch = has(LAUNCH_EVENTS, name) || name === 'session_alive';
     if (!isLaunch) {
       ev.platform = 'web';
       ev.sdk_version = 'blazium-web/' + VERSION;
@@ -1413,11 +1672,16 @@
     var ids = [];
     // The service corrects the event times when the clock is wrong. Each attempt builds this again.
     var base = { sent_at: Math.floor(serverNow() / 1000), partial: true, events: [] };
+    var agreed = records.length > 0 && agreedRow(records[0]);
+    if (agreed) {
+      base.sessions_agreed = true;
+      base.os = 'web';
+    }
     if (analyticsCfg.editor) base.editor = true;
     if (analyticsCfg.debug_build) base.debug_build = true;
     if (analyticsCfg.editor_test) base.editor_test = true;
     if (analyticsCfg.config_version) base.config_version = str(analyticsCfg.config_version).slice(0, 64);
-    if (canPersistInstallId()) {
+    if (canPersistInstallId() && !(agreed && records[0].payload.event === 'session_alive')) {
       if (analyticsCfg.experiment_id && analyticsCfg.experiment_variant) {
         base.experiment_id = str(analyticsCfg.experiment_id).slice(0, 64);
         base.experiment_variant = str(analyticsCfg.experiment_variant).slice(0, 64);
@@ -1430,6 +1694,7 @@
     var used = baseBytes;
     for (var i = 0; i < records.length && out.length < ANALYTICS_MAX_BATCH_EVENTS; i++) {
       var r = records[i];
+      if (agreedRow(r) !== agreed) continue;
       var extra = r.bytes + (out.length > 0 ? 1 : 0);
       if (out.length > 0 && used + extra > maxBytes) break;
       if (out.length === 0 && used + extra > maxBytes) break;
@@ -1523,7 +1788,7 @@
       credentials: 'omit',
       mode: 'cors',
       cache: 'no-store',
-      keepalive: true,
+      keepalive: record.payload.event !== 'session_alive',
       headers: headers,
       body: batch.body
     }).then(function (res) {
@@ -1550,7 +1815,7 @@
       sendDirectNoQueue(record).then(noop, noop);
       return ok({ event_id: record.event_id, session_id: record.payload.session_id, queued: false, direct: true, anonymous: true });
     }
-    var counts = consentState === 'granted' && has(LAUNCH_EVENTS, record.payload.event) && record.payload.anonymous === false && record.payload.session_id === sessionId;
+    var counts = consentState === 'granted' && record.payload.ending !== 'recovered' && has(LAUNCH_EVENTS, record.payload.event) && record.payload.anonymous === false && record.payload.session_id === sessionId;
     if (counts) launchRows[record.event_id] = 1;
     memQueue.push(record);
     memQueueBytes += record.bytes;
@@ -1586,13 +1851,17 @@
     var pending = memQueue.filter(function (r) { return !unloadInflightIds[r.event_id]; });
     if (pending.length === 0) return false;
     var token = win.fetch && mayCountLaunches() ? heldLaunchToken() : '';
-    var launches = token ? pending.filter(launchRow) : [];
-    if (launches.length > 0 && launches.length < pending.length) {
-      var first = sendUnloadBatch(launches, ANALYTICS_MAX_BEACON_BYTES / 4, token);
-      var rest = pending.filter(function (r) { return !launchRow(r); });
-      return sendUnloadBatch(rest, ANALYTICS_MAX_BEACON_BYTES * 3 / 4, '') || first;
-    }
-    return sendUnloadBatch(pending, ANALYTICS_MAX_BEACON_BYTES, launches.length > 0 ? token : '');
+    // Keep the two independent permissions separate even during pagehide.
+    var groups = [[], [], [], []];
+    pending.forEach(function (r) {
+      groups[(agreedRow(r) ? 0 : 2) + (token && launchRow(r) ? 0 : 1)].push(r);
+    });
+    var count = groups.filter(function (g) { return g.length; }).length;
+    var sent = false;
+    groups.forEach(function (rows, i) {
+      if (rows.length) sent = sendUnloadBatch(rows, Math.floor(ANALYTICS_MAX_BEACON_BYTES / count), i % 2 ? '' : token) || sent;
+    });
+    return sent;
   }
   function sendUnloadBatch(pending, maxBytes, token) {
     var appId = analyticsAppId();
@@ -1685,7 +1954,7 @@
           if (!consentAllowsTracking() || memQueue.length === 0) break;
           // The player or the answer may have changed during the request.
           if (token && token === heldLaunchToken() && mayCountLaunches() && memQueue.some(launchRow)) records = memQueue.filter(launchRow);
-          else token = '';
+          else { token = ''; records = memQueue; }
         }
         var batch = buildBatchEnvelope(records, ANALYTICS_MAX_REQUEST_BYTES);
         if (!batch) break;
@@ -1763,6 +2032,7 @@
   function startAnalyticsSession(params) {
     params = isObj(params) ? params : {};
     var now = Date.now();
+    if (play && sessionActive) return ok({ session_id: play.id, already_active: true });
     if (isHex32(params.session_id) && params.session_id !== installId) {
       sessionId = params.session_id;
       syncSessionMeta(sessionId);
@@ -1787,7 +2057,8 @@
       saveMeta('session_count', sessionCount).then(noop, noop);
       persistSessionMeta(false);
     }
-    var rec = buildEventRecord('session_start', {});
+    var rec = play ? playRecord('session_start', {}, sessionId) :
+      buildEventRecord('session_start', {});
     var r = enqueueRecord(rec);
     if (!r.ok) return r;
     return ok(Object.assign({}, r.data, { session_id: sessionId, session_count: sessionCount }));
@@ -1811,8 +2082,13 @@
       saveMeta('total_playtime_seconds', totalPlaytimeSeconds).then(noop, noop);
       persistSessionMeta(true);
     }
-    var rec = buildEventRecord('session_end', { seconds: secs }, ct !== undefined ? { session_id: sid, client_time: ct } : { session_id: sid });
+    var rec = play ? playRecord('session_end', { seconds: secs }, sid, ct, play.endId) :
+      buildEventRecord('session_end', { seconds: secs }, { session_id: sid, client_time: ct });
     var r = enqueueRecord(rec);
+    if (play && r.ok) {
+      try { win.sessionStorage.setItem(analyticsMetaKey('page_run'), 'ended:' + sid); } catch (e) { /* optional */ }
+    }
+    releasePlay();
     if (!r.ok) return r;
     if (str(params.reason).trim().toLowerCase() === 'quit' || params.quit === true) {
       var quitRec = buildEventRecord('quit', {}, ct !== undefined ? { session_id: sid, client_time: ct } : { session_id: sid });
@@ -1915,6 +2191,7 @@
         sessionVisibleSince = 0;
       }
       if (!sessionHiddenAt) sessionHiddenAt = now;
+      if (isPagehide) playRevision++;
       if (isPagehide && sessionActive) {
         endAnalyticsSession({ seconds: clampInt(Math.round(sessionVisibleMs / 1000), 0, 86400) });
       } else if (sessionActive) {
@@ -1923,7 +2200,7 @@
       flushUnloadSync();
       return;
     }
-    if (sessionHiddenAt > 0 && (now - sessionHiddenAt) >= analyticsCfg.session_timeout_ms) {
+    if (!play && sessionActive && sessionHiddenAt > 0 && (now - sessionHiddenAt) >= analyticsCfg.session_timeout_ms) {
       var pauseAt = sessionHiddenAt;
       sessionHiddenAt = 0;
       if (sessionActive) {
@@ -1933,7 +2210,7 @@
       return;
     }
     sessionHiddenAt = 0;
-    if (sessionActive) sessionVisibleSince = now;
+    if (sessionActive && !sessionVisibleSince) sessionVisibleSince = now;
   }
 
   function pickFields(src, allowed) {
@@ -1945,9 +2222,13 @@
     return out;
   }
 
-  async function analyticsDispatch(action, params) {
+  async function analyticsDispatch(action, params, windowChoice) {
     params = isObj(params) ? params : {};
     if (action === 'configure') {
+      if ((typeof params.app_id === 'string' && params.app_id.trim() !== analyticsAppId()) ||
+          (typeof params.build_id === 'string' && params.build_id.trim() !== analyticsBuildId()) ||
+          (typeof params.endpoint === 'string' && params.endpoint.trim() !== analyticsCfg.endpoint) ||
+          params.editor || params.editor_test || params.debug_build) cancelPlay();
       if (typeof params.app_id === 'string') analyticsCfg.app_id = params.app_id.trim();
       if (typeof params.build_id === 'string') analyticsCfg.build_id = params.build_id.trim();
       if (typeof params.app_version === 'string') analyticsCfg.app_version = params.app_version.trim();
@@ -1981,8 +2262,8 @@
       if (typeof params.session_timeout_ms === 'number' && isFinite(params.session_timeout_ms)) {
         analyticsCfg.session_timeout_ms = clampInt(params.session_timeout_ms, 1000, 24 * 60 * 60 * 1000);
       }
-      if (storageState === 'unknown') await ensureAnalyticsReady();
-    else analyticsActive = true;
+      await ensureAnalyticsReady();
+      await resumePlay(playRevision);
       return ok({
         app_id: analyticsAppId(),
         build_id: analyticsBuildId(),
@@ -1991,8 +2272,7 @@
       });
     }
 
-    if (storageState === 'unknown') await ensureAnalyticsReady();
-    else analyticsActive = true;
+    await ensureAnalyticsReady();
 
     switch (action) {
       case 'getState':
@@ -2003,7 +2283,10 @@
           session_active: sessionActive,
           install_id: canPersistInstallId() ? installId : '',
           consent: consentState,
+          consent_text: sessionsAvailable() ? consentText() : 0,
           consent_required: analyticsCfg.require_consent,
+          sessions_available: sessionsAvailable(),
+          sessions_agreed: !!play,
           queued: memQueue.length,
           queued_bytes: memQueueBytes,
           storage_available: storageState === 'available',
@@ -2012,6 +2295,11 @@
           current_screen: currentScreen,
           player_group: playerGroup
         });
+      case 'setConsentFromWindow':
+        return consentFromWindow(params);
+      case 'setScene':
+        if (play) playScene = sessionScene(params.scene);
+        return ok({});
       case 'setConsent': {
         var allowed = has(params, 'analytics') ? params.analytics === true : params.consent === true;
         // A no to analytics or to errors also stops the error reports of the page. A yes is not passed on:
@@ -2023,28 +2311,44 @@
           analyticsCfg.require_consent = params.required;
           analyticsCfg._consentConfigured = true;
         }
+        var revision = playRevision;
+        if (windowChoice && (windowChoice.revision !== revision || !sessionsAvailable())) {
+          return ok({ consent: consentState });
+        }
         consentState = allowed ? 'granted' : 'denied';
         if (!allowed) {
+          consentApp = '';
+          broadcastWithdrawal();
+          cancelPlay();
           stopFlushTimer();
           memQueue = [];
           memQueueBytes = 0;
           installId = '';
           rcForgetPlayer();
           if (storageState === 'available') {
-            await idbClear('queue');
-            await deleteMeta('install_id');
             await saveMeta('consent', 'denied');
+            await idbClear('queue');
+            await forgetPlays();
+            await deleteMeta('active_session');
+            await deleteMeta('install_id');
           }
           return ok({ consent: 'denied', queued: 0, install_id: '' });
         }
         if (storageState === 'available') {
-          await saveMeta('consent', 'granted');
-          ensureInstallId();
+          if (windowChoice) consentApp = analyticsAppId();
+          var row = { key: analyticsMetaKey('consent'), value: 'granted' };
+          if (consentText() === 2) row.consent_text = 2;
+          await idbPut('meta', row);
+          if (revision === playRevision && consentState === 'granted') {
+            ensureInstallId();
+            await resumePlay(revision, windowChoice && windowChoice.scene);
+          }
         }
         startFlushTimer();
         return ok({ consent: 'granted', install_id: canPersistInstallId() ? installId : '', storage_available: storageState === 'available' });
       }
       case 'resetInstallId': {
+        cancelPlay();
         if (!canPersistInstallId()) {
           installId = '';
           return ok({ install_id: '', storage_available: storageState === 'available' });
@@ -2054,6 +2358,9 @@
         return ok({ install_id: installId });
       }
       case 'deleteMyData': {
+        consentApp = '';
+        broadcastWithdrawal();
+        cancelPlay();
         stopFlushTimer();
         memQueue = [];
         memQueueBytes = 0;
@@ -2252,6 +2559,8 @@
   };
   var rcInflight = null;
   var rcTimer = null;
+  var rcPersonal = false; // the values were chosen for the signed-in player
+  var rcGroups = false; // the game has values for a group of players
 
   function rcClearExperiments() {
     rcState.experiment_id = '';
@@ -2304,6 +2613,7 @@
   function rcLoadCache(appId) {
     if (!appId) return false;
     if (rcState.loaded_for === appId) return rcState.cached;
+    rcPersonal = false;
     rcState = { loaded_for: appId, version: '', etag: '', channel: rcCfg.channel || 'stable', values: {}, experiment_id: '', experiment_variant: '', experiments: {}, updated_at: 0, cached: false };
     try {
       if (!win.localStorage || typeof win.localStorage.getItem !== 'function') return false;
@@ -2342,7 +2652,8 @@
   }
 
   function rcSaveCache(appId) {
-    if (!appId) return;
+    // Somebody else may open the page next. The normal values stay saved.
+    if (!appId || rcPersonal) return;
     try {
       if (!win.localStorage || typeof win.localStorage.setItem !== 'function') return;
       var payload = {
@@ -2362,6 +2673,7 @@
   }
 
   function rcClearCache(appId) {
+    rcPersonal = false;
     rcState = { loaded_for: appId || '', version: '', etag: '', channel: rcCfg.channel || 'stable', values: {}, experiment_id: '', experiment_variant: '', experiments: {}, updated_at: 0, cached: false };
     analyticsCfg.config_version = '';
     rcClearExperiments();
@@ -2382,6 +2694,19 @@
     rcClearCache(appId);
     var again = function () { return refreshRemoteConfig({ force: true }); };
     (rcInflight ? rcInflight.then(again, again) : again()).then(noop, noop);
+  }
+
+  // Values for a group belong to the player who was signed in.
+  function rcLoginChanged() {
+    if (rcPersonal) return rcForgetPlayer();
+    var again = function () { return rcGroups ? refreshRemoteConfig({ force: true }) : null; };
+    if (rcInflight || rcGroups) (rcInflight || Promise.resolve()).then(again, again).then(noop, noop);
+  }
+
+  // A developer can give a group of players other values. The service says when a game has such values.
+  // Only then, and only for a signed-in player who said yes to analytics, the SDK asks with a token.
+  function rcMayAsk(appId) {
+    return mayCountLaunches() && canPersistInstallId() && appId === gameUid() && !str(rcCfg.endpoint).trim();
   }
 
   function rcStopTimer() {
@@ -2451,15 +2776,26 @@
       if (rcState.etag && params.force !== true) {
         headers['If-None-Match'] = rcState.etag;
       }
-      var res;
+      var res, parsed, data, token, at;
+      var asks = !!rk && rcGroups && rcMayAsk(appId);
       try {
-        res = await timedFetch(url, {
-          method: 'GET',
-          credentials: 'omit',
-          mode: 'cors',
-          cache: 'no-store',
-          headers: headers
-        }, REQUEST_TIMEOUT);
+        for (;;) {
+          at = epoch;
+          token = asks ? await launchToken() : '';
+          if (token) headers.Authorization = 'Bearer ' + token;
+          res = await timedFetch(url, {
+            method: 'GET',
+            credentials: 'omit',
+            mode: 'cors',
+            cache: 'no-store',
+            headers: headers
+          }, REQUEST_TIMEOUT);
+          parsed = res.ok ? (await readJSON(res)).json : null;
+          data = isObj(parsed) && isObj(parsed.data) ? parsed.data : parsed;
+          if (isObj(data)) rcGroups = data.player_groups === true;
+          if (asks || !rk || !rcGroups || !rcMayAsk(appId)) break;
+          asks = true;
+        }
       } catch (e) {
         return ok({ version: rcState.version, channel: rcState.channel, values: clone(rcState.values), cached: rcState.cached, offline: true });
       }
@@ -2469,13 +2805,11 @@
       if (!res.ok) {
         return ok({ version: rcState.version, channel: rcState.channel, values: clone(rcState.values), cached: rcState.cached, status: res.status });
       }
-      var parsed = (await readJSON(res)).json;
-      var data = isObj(parsed) && isObj(parsed.data) ? parsed.data : parsed;
       if (!isObj(data) || !isObj(data.values)) {
         return ok({ version: rcState.version, channel: rcState.channel, values: clone(rcState.values), cached: rcState.cached });
       }
-      if (rk && !canPersistInstallId()) {
-        // The player said no while this answer was on its way.
+      if ((rk && !canPersistInstallId()) || (token && at !== epoch)) {
+        // The player said no or somebody else signed in while this answer was on its way.
         return ok({ version: rcState.version, channel: rcState.channel, values: clone(rcState.values), cached: rcState.cached });
       }
       var nextValues = clone(data.values);
@@ -2487,6 +2821,7 @@
       var prevJson = JSON.stringify(rcState.values);
       var nextJson = JSON.stringify(nextValues);
       var changed = prevJson !== nextJson || rcState.version !== nextVersion || rcState.experiment_id !== nextExp.experiment_id || rcState.experiment_variant !== nextExp.experiment_variant;
+      rcPersonal = !!token;
       rcState.values = nextValues;
       rcState.version = nextVersion;
       rcState.channel = nextChannel;
@@ -2946,6 +3281,7 @@
         try { Object.defineProperty(fn, k, { value: sdk[k], enumerable: true, configurable: true, writable: false }); } catch (e) { /* ignore */ }
       });
       try { Object.defineProperty(fn, 'getSessionId', { value: sdk.getSessionId, enumerable: false, configurable: true, writable: false }); } catch (e) { /* ignore */ }
+      try { Object.defineProperty(fn, 'getAgreedSessionId', { value: sdk.getAgreedSessionId, enumerable: false, configurable: true, writable: false }); } catch (e) { /* ignore */ }
       try { Object.defineProperty(fn, '__bridge', { value: true, enumerable: false, configurable: true, writable: false }); } catch (e) { /* ignore */ }
     }
     try {
@@ -2971,6 +3307,7 @@
     getServerNowMs: serverNow
   };
   Object.defineProperty(api, 'getSessionId', { value: getAnalyticsSessionId, enumerable: false });
+  Object.defineProperty(api, 'getAgreedSessionId', { value: getAgreedSessionId, enumerable: false });
   Object.defineProperty(api, '__bridge', { value: true });
   Object.freeze(api);
   publish(api);

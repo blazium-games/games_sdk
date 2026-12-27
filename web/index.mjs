@@ -100,6 +100,8 @@ export const analytics = {
   setPlayerGroup: (group) => call('analytics.setPlayerGroup', { group: group ?? '' }),
   startSession: (opts = {}) => call('analytics.startSession', opts),
   endSession: (opts = {}) => call('analytics.endSession', opts),
+  setConsentFromWindow: (choice) => call('analytics.setConsentFromWindow', choice),
+  setScene: (scene) => call('analytics.setScene', { scene }),
   setConsent: (choice) => call('analytics.setConsent', typeof choice === 'boolean' ? { analytics: choice } : choice),
   flush: (opts = {}) => call('analytics.flush', opts),
   resetInstallId: () => call('analytics.resetInstallId', {}),

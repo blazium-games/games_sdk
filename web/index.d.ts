@@ -133,6 +133,16 @@ export interface ConsentChoice {
   required?: boolean;
 }
 
+// Only for an explicit answer to the usage text in the consent window.
+// Unknown eligibility must never be represented as false.
+export interface WindowConsentChoice {
+  text_version: 2;
+  usage: boolean;
+  school_project?: boolean;
+  child_account?: boolean;
+  scene?: string;
+}
+
 export interface SessionStartOptions {
   session_id?: string;
   force?: boolean;
@@ -154,7 +164,10 @@ export interface AnalyticsState {
   session_active: boolean;
   install_id: string;
   consent: 'unknown' | 'granted' | 'denied';
+  consent_text: 0 | 2;
   consent_required: boolean;
+  sessions_available: boolean;
+  sessions_agreed: boolean;
   queued: number;
   queued_bytes: number;
   storage_available: boolean;
@@ -207,6 +220,8 @@ export interface AnalyticsClient {
   setPlayerGroup(group: string | null): Promise<BridgeResult<{ player_group: string }>>;
   startSession(opts?: SessionStartOptions): Promise<BridgeResult<{ session_id: string; session_count?: number; already_active?: boolean }>>;
   endSession(opts?: SessionEndOptions): Promise<BridgeResult<{ session_id: string; seconds: number; total_playtime_seconds: number }>>;
+  setConsentFromWindow(choice: WindowConsentChoice): Promise<BridgeResult<{ consent: 'granted' | 'denied'; sessions_agreed: boolean; session_id: string }>>;
+  setScene(scene: string): Promise<BridgeResult>;
   setConsent(choice: boolean | ConsentChoice): Promise<BridgeResult<{ consent: 'granted' | 'denied'; install_id: string; queued?: number; storage_available?: boolean }>>;
   flush(opts?: FlushOptions): Promise<BridgeResult<FlushResult>>;
   resetInstallId(): Promise<BridgeResult<{ install_id: string; storage_available?: boolean }>>;
