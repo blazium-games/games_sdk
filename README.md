@@ -26,7 +26,7 @@ Building the shared library yourself is not supported, because the source is pri
 
 On Linux the library needs an x86-64 system with glibc 2.28 (`GLIBC_2.28`) and the libstdc++ of GCC 8 (`GLIBCXX_3.4.25`), or newer. Debian 10, Ubuntu 20.04 and RHEL 8 are the oldest that have both. Each release is loaded on AlmaLinux 8, Ubuntu 20.04, Ubuntu 22.04 and Debian 12 before it is published. Sign-in without a launcher also needs `libcurl.so.4` on the player's system. Releases up to sdk-v2.3.9 need glibc 2.38. Releases sdk-v2.2.0 to sdk-v2.4.0 do not accept the Blazium Games launcher on Linux, so a game with one of them cannot use the launcher's sign-in there. Use a newer release.
 
-Ship `blazium_api64.dll` or `libblazium_api.so` next to the game executable, with `game.blaze`. Link the import library on Windows. Include `public/` on the header path. Godot, Unity and Unreal use their own packages ([games_plugin](https://github.com/blazium-games/games_plugin), [games_unity](https://github.com/blazium-games/games_unity), [games_unreal](https://github.com/blazium-games/games_unreal)) that call the same C API. A Blazium Engine game loads this same library through the public `BlaziumGames` singleton. In launcher mode the library still talks to the launcher. The module is not a second host.
+Ship `blazium_api64.dll` or `libblazium_api.so` next to the game executable, with `game.blaze`. Link the import library on Windows. Include `public/` on the header path. Godot, Unity and Unreal use their own packages ([games_plugin](https://github.com/blazium-games/games_plugin), [games_unity](https://github.com/blazium-games/games_unity), [games_unreal](https://github.com/blazium-games/games_unreal)) that call the same C API. For Godot, the native extension [games_godot](https://github.com/blazium-games/games_godot) includes this library. A Blazium Engine game loads this same library through the public `BlaziumGames` singleton. In launcher mode the library still talks to the launcher. The module is not a second host.
 
 ## Web bridge
 
@@ -91,7 +91,7 @@ With `"mode": "standalone"`, `BlaziumAPI_InitEx` does not look for a host. It re
 
 ## Tokens for the Scripted API and lobbies
 
-The SDK never creates a token. The host keeps the player's login JWT, and `RequestToken` asks it for a short-lived token bound to this game and to one audience: `sapi` for the Scripted API, `lobby` for lobbies, `events` for analytics and settings, or `server` for your dedicated server (only in standalone mode).
+The SDK never creates a token. The host keeps the player's login JWT, and `RequestToken` asks it for a short-lived token bound to this game and to one audience: `sapi` for the Scripted API, `lobby` for lobbies, `events` for analytics and settings, or `server` for your dedicated server. In a game started from the launcher, `server` needs launcher 0.2.71 or newer; an older one answers `bad_audience`.
 
 ```cpp
 const char *reply = BlaziumUser()->RequestToken("sapi");   // or BlaziumAPI_RequestToken("sapi")

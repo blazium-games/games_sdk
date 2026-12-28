@@ -33,7 +33,8 @@ S_API const char *S_CALLTYPE BlaziumAPI_FetchIce(const char *session_id);
 S_API const char *S_CALLTYPE BlaziumAPI_LobbySeat();
 S_API const char *S_CALLTYPE BlaziumAPI_LeaveLobby();
 // Asks the host for a short-lived token for this game. audience is "sapi" (Scripted API), "lobby",
-// "events" (analytics and settings) or, only in standalone mode, "server" (your dedicated server checks it).
+// "events" (analytics and settings) or "server" (your dedicated server checks it).
+// A launcher older than 0.2.71 refuses "server" with bad_audience. Standalone mode does not need the launcher.
 // Returns {"ok":true,"token":"...","audience":"sapi","game_uid":"...","expires_at":"<RFC3339>","expires_in":<seconds>}
 // or {"ok":false,"code":"...","error":"..."}. The SDK never mints a token; the host asks blazium.games. A token is
 // reused until a minute before it expires; only a "server" token is new each time, because it works once. Send it as "Authorization: Bearer <token>" and treat it as a secret.
@@ -160,3 +161,11 @@ S_API const char *S_CALLTYPE BlaziumAPI_SetScene(const char *scene_name);
 // The folder where this game keeps the player's files, as an absolute path. A launcher takes the picture of
 // ReportInGameBug only from this folder or from the temporary folder. A standalone game does not need it.
 S_API const char *S_CALLTYPE BlaziumAPI_SetUserDir(const char *path);
+
+// ---- Reports that wait, in a session where nothing may be sent --------------------------------------
+// Appended at the end. An older library does not have this function and sends the reports that wait.
+// 1 holds the reports that BlaziumAPI_SaveBugReport kept, for example while a school class plays. 0 sends them
+// again, each with its old id. Call it before Init, so that the start sends nothing. It stays as it is until
+// the next call, also after Shutdown. A request that has begun still ends. A held report keeps its seven days.
+// It does not hold a new report: BlaziumAPI_ReportInGameBug sends that one. Always {"ok":true}.
+S_API const char *S_CALLTYPE BlaziumAPI_HoldSavedBugReports(int32_t hold);
