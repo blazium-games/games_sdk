@@ -63,7 +63,7 @@ A result is `{ ok: true, data }` or `{ ok: false, error: { code, message, retrya
 | `auth.logout` | End the play session and clear the cached tokens. |
 | `host.requestFullscreen` | Ask the store page to enter or leave fullscreen. `on` defaults to true. Returns `NO_HOST` outside the frame. |
 | `time.now` | `{ server_now_ms }`. `getServerNowMs()` returns the same clock. |
-| `sapi.call` | Call one Scripted API logic. `logic` is the route name. `method` is `GET`, `POST`, `PUT`, `PATCH`, or `DELETE` (default `POST`). `action`, `body`, `query`, `channel`, `build_id`, `anonymous`, and `idempotency_key` are optional. |
+| `sapi.call` | Call one Scripted API logic. `logic` is the route name. `method` is `GET`, `POST`, `PUT`, `PATCH`, or `DELETE` (default `POST`). `action`, `body`, `query`, `channel`, `build_id`, `anonymous`, and `idempotency_key` are optional. A 429 or 503 is tried again up to three times with the same key. Another 5xx answer is not, because the script may already have changed something. |
 | `lobby.config` | The lobby settings from the play session, plus `ice_available`. |
 | `lobby.token` | A short-lived lobby token. A guest gets `AUTH_REQUIRED`. |
 | `lobby.iceServers` | Relay servers. `session_id` is optional. Discord and Telegram return `NOT_SUPPORTED`. |

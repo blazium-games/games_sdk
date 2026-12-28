@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Web SDK 1.6.3: a Scripted API call is sent again after a 504 only when our host sent it in place of a 503. Any other 504 can come after the script changed something, and a second try could change it twice.
 - Browser games can use `analytics.setConsentFromWindow` and `analytics.setScene`. The web SDK checks the saved notice version before it resumes play sessions.
 - Play sessions for games on Windows and Linux. `BlaziumAPI_SetConsentForText` takes the player's answer and the number of the words that the player read. After a yes to text 2, the service keeps a record of each play session, and the SDK sends a sign of life once a minute with the scene from `BlaziumAPI_SetScene`. `BlaziumAPI_SetConsent` works as before and is never a yes to play sessions.
 - A bug report names the play session only when the player said yes to usage events, and says so with `session_agreed`. Before this, a game without the launcher also named it in three cases: the game never asked, the player said no while the session was running, or the player agreed to script errors only.

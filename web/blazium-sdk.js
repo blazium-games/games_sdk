@@ -1,5 +1,5 @@
 /*
- * Blazium web bridge SDK, version 1.6.2.
+ * Blazium web bridge SDK, version 1.6.3.
  *
  * Served by the play origin as /blazium-sdk.js and loaded early in <head>. It defines window.Blazium.
  * Plain ES2017, no inline script needed. Loading it twice is harmless.
@@ -12,7 +12,7 @@
   'use strict';
   if (!win || (win.Blazium && win.Blazium.__bridge)) return;
 
-  var VERSION = '1.6.2';
+  var VERSION = '1.6.3';
   var PROTO = '1.0';
   var SAPI = 'https://sapi.blazium.online';
   var MANIFEST = 'https://api.blazium.online/api/v1/runtime/games/';
@@ -575,7 +575,10 @@
         delete tokenInflight.sapi;
         continue;
       }
-      if ((res.status === 429 || res.status === 503 || res.status === 504) && attempt < MAX_RETRIES) {
+      // Our host sends a 504 in place of the service's 503 and names the 503 in a header. Any other 504 can
+      // come after the script changed something, so it is not sent again.
+      var replaced503 = res.status === 504 && headerOf(res, 'x-do-orig-status') === '503';
+      if ((res.status === 429 || res.status === 503 || replaced503) && attempt < MAX_RETRIES) {
         var ra = parseFloat(headerOf(res, 'retry-after'));
         var wait = ra > 0 ? ra * 1000 : 500 * Math.pow(2, attempt);
         await sleep(Math.min(8000, wait));
