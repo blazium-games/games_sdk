@@ -1,5 +1,5 @@
 /*
- * Blazium web bridge SDK, version 1.7.0.
+ * Blazium web bridge SDK, version 1.7.1.
  *
  * Served by the play origin as /blazium-sdk.js and loaded early in <head>. It defines window.Blazium.
  * Plain ES2017, no inline script needed. Loading it twice is harmless.
@@ -12,7 +12,7 @@
   'use strict';
   if (!win || (win.Blazium && win.Blazium.__bridge)) return;
 
-  var VERSION = '1.7.0';
+  var VERSION = '1.7.1';
   var PROTO = '1.0';
   var SAPI = 'https://sapi.blazium.online';
   var MANIFEST = 'https://api.blazium.online/api/v1/runtime/games/';
@@ -767,6 +767,38 @@
       lobbyWS = null;
     }
   }
+  var LOBBY_LEAVE_MS = 3000;
+  var lobbyLeft = 0; // how often the page left. An attempt to connect from before does not go on.
+  var lobbyLeaving = null; // the goodbye of the last socket
+  // The server keeps a player's seat for a while after a closed socket, so tell it first and close after its answer.
+  function leaveLobby() {
+    lobbyLeft++;
+    lobbyOpening = null;
+    var ws = lobbyWS;
+    if (!ws || ws.readyState !== 1) {
+      closeLobby();
+      return lobbyLeaving || Promise.resolve();
+    }
+    lobbyWS = null;
+    lobbyHold = '';
+    dropLobbyWaits();
+    var env = lobbyEnvelope('leave_lobby', {}, '');
+    var bye = new Promise(function (resolve) {
+      var timer;
+      ws.blaziumLeft = function (msg) {
+        if (msg && (str(msg.id) !== env.id || typeof msg.ok !== 'boolean')) return;
+        win.clearTimeout(timer);
+        ws.blaziumLeft = function () {};
+        try { ws.close(); } catch (e) { /* ignore */ }
+        resolve();
+      };
+      timer = win.setTimeout(function () { ws.blaziumLeft(null); }, LOBBY_LEAVE_MS);
+      try { ws.send(JSON.stringify(env)); } catch (e) { ws.blaziumLeft(null); }
+    });
+    lobbyLeaving = bye;
+    bye.then(function () { if (lobbyLeaving === bye) lobbyLeaving = null; });
+    return bye;
+  }
   function dropLobbyWaits() {
     var open = lobbyWaits;
     lobbyWaits = {};
@@ -866,6 +898,7 @@
         var msg = null;
         try { msg = JSON.parse(str(ev && ev.data)); } catch (e) { msg = null; }
         if (!isObj(msg)) return;
+        if (ws.blaziumLeft) { ws.blaziumLeft(msg); return; }
         if (lobbyWS === ws) lobbyAnswer(msg);
         emit('lobby.message', msg);
       };
@@ -874,7 +907,10 @@
       };
       ws.onclose = function () {
         if (!settled) { settled = true; reject(fail('NETWORK', 'the lobby socket could not be opened', true)); }
-        if (lobbyWS === ws) closeLobby();
+        if (ws.blaziumLeft) { ws.blaziumLeft(null); return; }
+        if (lobbyWS !== ws) return;
+        closeLobby();
+        emit('lobby.closed', {});
       };
     });
   }
@@ -889,19 +925,28 @@
     return mine.socket;
   }
   async function connectLobby(params) {
-    if (lobbyWS && lobbyWS.readyState === 1 && lobbyEpoch === epoch) return lobbyWS;
+    if (lobbyOpen()) return lobbyWS;
     closeLobby();
     var ep = epoch;
+    var left = lobbyLeft;
+    if (lobbyLeaving) await lobbyLeaving;
     var entry = { ticket: str(params && params.ticket), lobby: str(params && (params.lobby_id || params.lobby)) };
     if (!entry.ticket) entry = await lobbyAdmit(entry.lobby);
     // The player can change while the service answers. The new player's own call connects then.
     if (ep !== epoch) throw fail('NETWORK', 'the sign-in changed', true);
+    if (left !== lobbyLeft) throw leftFail();
     lobbyHold = entry.lobby;
     return openLobbySocket(entry.ticket);
   }
+  function lobbyOpen() { return !!lobbyWS && lobbyWS.readyState === 1 && lobbyEpoch === epoch; }
+  function leftFail() { return fail('NETWORK', 'the page left the lobby', true); }
   async function lobbyOp(op, payload, params) {
-    var ws;
-    try { ws = await ensureLobby(params); } catch (e) { return toFail(e); }
+    var ws = lobbyWS;
+    // An open socket is used at once, so a message goes out before a lobby.forget that follows it.
+    if (!lobbyOpen()) {
+      try { ws = await ensureLobby(params); } catch (e) { return toFail(e); }
+      if (lobbyWS !== ws) return leftFail();
+    }
     var lobby = str(params && (params.lobby || params.lobby_id)) || lobbyHold;
     var env = lobbyEnvelope(op, payload, lobby);
     try { ws.send(JSON.stringify(env)); } catch (e) { return fail('NETWORK', 'the lobby socket could not send', true); }
@@ -932,6 +977,7 @@
       if (lobbyWS === ws) closeLobby();
       return auth;
     }
+    if (lobbyWS !== ws) return leftFail();
     var answer = await lobbyAsk(ws, lobbyEnvelope(op, payload, ''));
     if (!answer.ok) return answer;
     var id = str(answer.data.lobby_id) || payload.lobby_id;
@@ -3108,7 +3154,7 @@
         tokens.lobby = null;
         delete tokenInflight.lobby;
         iceCache = {};
-        closeLobby();
+        await leaveLobby();
         return ok({});
       case 'lobby.create':
         return lobbyEnter('create_lobby', params);

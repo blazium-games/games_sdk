@@ -67,9 +67,9 @@ A result is `{ ok: true, data }` or `{ ok: false, error: { code, message, retrya
 | `lobby.config` | The lobby settings from the play session, plus `ice_available`. |
 | `lobby.token` | A short-lived lobby token. A guest gets `AUTH_REQUIRED`. |
 | `lobby.iceServers` | Relay servers. `session_id` is optional. Discord and Telegram return `NOT_SUPPORTED`. |
-| `lobby.forget` | Drop the cached lobby token, relay list, and lobby socket. |
+| `lobby.forget` | Leave the lobby, and drop the cached lobby token, relay list, and lobby socket. A `lobby.create` or `lobby.join` that still waits ends with `NETWORK`. |
 | `lobby.create` | Make a lobby and enter it. All of `name`, `password`, `max_players`, `sealed` and `tags` are optional. The answer comes from the lobby server and holds `lobby_id`. It can take 30 seconds while the lobby script loads. |
-| `lobby.join` | Join a lobby. `lobby_id`, and `password` if it has one. The answer comes from the lobby server. It can take 30 seconds while the lobby script loads. With `retryable`, try again later. `FEATURE_OFF` means that lobbies are off for the game, and `AUTH_REQUIRED` that the player does not have it. |
+| `lobby.join` | Join a lobby. `lobby_id`, and `password` if it has one. The answer comes from the lobby server. It can take 30 seconds while the lobby script loads. With `retryable`, try again later. `FEATURE_OFF` means that lobbies are off for the game, and `AUTH_REQUIRED` that the player is a guest, is not signed in, or does not have the game. |
 | `lobby.send` | Send a lobby action. `action_id` and `params`. |
 | `lobby.start` | Send the `start_game` action. |
 | `lobby.ready` | Send the `ready` action. `ready` defaults to true. |
@@ -120,4 +120,4 @@ A result is `{ ok: true, data }` or `{ ok: false, error: { code, message, retrya
 
 ## Events
 
-`godotOnEvent` receives `(name, json)`. The names a game sees include `ready`, `auth.changed`, `lobby.credentials_invalidated`, `wallet.updated`, `focus.gained`, `focus.lost`, `lifecycle.visible`, `lifecycle.hidden`, `net.online`, `net.offline`, `overlay.changed`, `launch.intent`, `audio.host_mute`, and `lifecycle.fullscreen`. `getInitDataJson()` is the init payload the host sent, or `{}` before it arrives.
+`godotOnEvent` receives `(name, json)`. The names a game sees include `ready`, `auth.changed`, `lobby.credentials_invalidated`, `lobby.message` (what the lobby server sent), `lobby.closed` (the lobby connection ended by itself), `wallet.updated`, `focus.gained`, `focus.lost`, `lifecycle.visible`, `lifecycle.hidden`, `net.online`, `net.offline`, `overlay.changed`, `launch.intent`, `audio.host_mute`, and `lifecycle.fullscreen`. `getInitDataJson()` is the init payload the host sent, or `{}` before it arrives.

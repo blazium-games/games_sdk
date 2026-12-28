@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Web SDK 1.7.1: `lobby.forget` tells the lobby server that the player leaves. Before this it only closed the connection, so the seat stayed taken for some seconds and the next `lobby.create` or `lobby.join` was refused with `ALREADY_IN_LOBBY`. It also ends a create or join that still waits. The new event `lobby.closed` says that the lobby connection ended by itself.
 - Web SDK 1.7.0: a browser game can make and join a lobby with `lobby.create` and `lobby.join`. Both wait for the lobby server's answer. `lobby.send`, `lobby.chat` and the other lobby calls then use that lobby.
 - `BlaziumAPI_HoldSavedBugReports` holds the bug reports that wait on the device, and sends them again later with their old id. A game calls it before `BlaziumAPI_InitEx` when nothing may be sent, for example in a school. New reports are not held.
 - A bug report that waits on the device longer than seven days is deleted at the next start also when a younger one waits in front of it and cannot be sent.
