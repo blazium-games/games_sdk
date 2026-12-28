@@ -140,6 +140,8 @@ var lobby = {
   token: function () { return call('lobby.token'); },
   iceServers: function (sessionId) { return call('lobby.iceServers', sessionId ? { session_id: sessionId } : {}); },
   forget: function () { return call('lobby.forget'); },
+  create: function (options) { return call('lobby.create', options || {}); },
+  join: function (lobbyId, options) { return call('lobby.join', Object.assign({}, options, { lobby_id: lobbyId })); },
   send: function (actionId, params) { return call('lobby.send', { action_id: actionId, params: params || {} }); },
   start: function (params) { return call('lobby.start', { params: params || {} }); },
   ready: function (ready) { return call('lobby.ready', { ready: ready !== false }); },

@@ -68,6 +68,8 @@ A result is `{ ok: true, data }` or `{ ok: false, error: { code, message, retrya
 | `lobby.token` | A short-lived lobby token. A guest gets `AUTH_REQUIRED`. |
 | `lobby.iceServers` | Relay servers. `session_id` is optional. Discord and Telegram return `NOT_SUPPORTED`. |
 | `lobby.forget` | Drop the cached lobby token, relay list, and lobby socket. |
+| `lobby.create` | Make a lobby and enter it. All of `name`, `password`, `max_players`, `sealed` and `tags` are optional. The answer comes from the lobby server and holds `lobby_id`. It can take 30 seconds while the lobby script loads. |
+| `lobby.join` | Join a lobby. `lobby_id`, and `password` if it has one. The answer comes from the lobby server. It can take 30 seconds while the lobby script loads. With `retryable`, try again later. `FEATURE_OFF` means that lobbies are off for the game, and `AUTH_REQUIRED` that the player does not have it. |
 | `lobby.send` | Send a lobby action. `action_id` and `params`. |
 | `lobby.start` | Send the `start_game` action. |
 | `lobby.ready` | Send the `ready` action. `ready` defaults to true. |

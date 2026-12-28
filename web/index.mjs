@@ -138,6 +138,8 @@ export const lobby = {
   token: () => call('lobby.token'),
   iceServers: (sessionId = '') => call('lobby.iceServers', sessionId ? { session_id: sessionId } : {}),
   forget: () => call('lobby.forget'),
+  create: (options = {}) => call('lobby.create', options),
+  join: (lobbyId, options = {}) => call('lobby.join', { ...options, lobby_id: lobbyId }),
   send: (actionId, params = {}) => call('lobby.send', { action_id: actionId, params }),
   start: (params = {}) => call('lobby.start', { params }),
   ready: (ready = true) => call('lobby.ready', { ready }),

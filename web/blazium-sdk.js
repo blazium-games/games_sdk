@@ -1,5 +1,5 @@
 /*
- * Blazium web bridge SDK, version 1.6.3.
+ * Blazium web bridge SDK, version 1.7.0.
  *
  * Served by the play origin as /blazium-sdk.js and loaded early in <head>. It defines window.Blazium.
  * Plain ES2017, no inline script needed. Loading it twice is harmless.
@@ -12,7 +12,7 @@
   'use strict';
   if (!win || (win.Blazium && win.Blazium.__bridge)) return;
 
-  var VERSION = '1.6.3';
+  var VERSION = '1.7.0';
   var PROTO = '1.0';
   var SAPI = 'https://sapi.blazium.online';
   var MANIFEST = 'https://api.blazium.online/api/v1/runtime/games/';
@@ -742,6 +742,8 @@
   var lobbyEpoch = -1;
   var lobbySeq = 1;
   var lobbyHold = '';
+  var lobbyWaits = {}; // a request id and the function that takes its answer
+  var LOBBY_WAIT_MS = 45000; // the server answers after 30 seconds at the latest while it loads a script
   function discordAppHost() {
     var h = str(loc && loc.hostname).toLowerCase();
     var m = /^(\d{17,20})\.discordsays\.com$/.exec(h);
@@ -759,10 +761,43 @@
   }
   function closeLobby() {
     lobbyHold = '';
+    dropLobbyWaits();
     if (lobbyWS) {
       try { lobbyWS.close(); } catch (e) { /* ignore */ }
       lobbyWS = null;
     }
+  }
+  function dropLobbyWaits() {
+    var open = lobbyWaits;
+    lobbyWaits = {};
+    Object.keys(open).forEach(function (id) { open[id](fail('NETWORK', 'the lobby connection ended', true)); });
+  }
+  // Sends one request and waits for the server's own answer to it.
+  function lobbyAsk(ws, env) {
+    return new Promise(function (resolve) {
+      var timer = win.setTimeout(function () {
+        delete lobbyWaits[env.id];
+        resolve(fail('TIMEOUT', 'the lobby did not answer', true));
+      }, LOBBY_WAIT_MS);
+      lobbyWaits[env.id] = function (result) {
+        win.clearTimeout(timer);
+        delete lobbyWaits[env.id];
+        resolve(result);
+      };
+      try { ws.send(JSON.stringify(env)); } catch (e) { lobbyWaits[env.id](fail('NETWORK', 'the lobby socket could not send', true)); }
+    });
+  }
+  function lobbyAnswer(msg) {
+    var take = has(lobbyWaits, str(msg.id)) ? lobbyWaits[str(msg.id)] : null;
+    if (!take) return;
+    // A join that waits for the script or the player's data gets ok with this state first, and its result later: a
+    // `seated` notice without ok, a second ok, or a refusal.
+    if (msg.ok === true && isObj(msg.payload) && msg.payload.state === 'lobby_loading') return;
+    if (msg.op === 'seated') { take(ok(isObj(msg.payload) ? msg.payload : {})); return; }
+    if (typeof msg.ok !== 'boolean') return;
+    var err = isObj(msg.err) ? msg.err : {};
+    take(msg.ok ? ok(isObj(msg.payload) ? msg.payload : {})
+      : fail(str(err.code) || 'SERVER_ERROR', str(err.msg) || 'the lobby refused the request', err.retryable === true));
   }
   function lobbyEnvelope(op, payload, lobby) {
     var id = String(lobbySeq++);
@@ -774,6 +809,18 @@
   function unwrapData(parsed) {
     if (isObj(parsed) && isObj(parsed.data)) return parsed.data;
     return isObj(parsed) ? parsed : {};
+  }
+  // Why games_service did not admit the player. A 409 with a code from 5000 on is a fault that passes.
+  function admitFail(status, parsed) {
+    var err = isObj(parsed.error) ? parsed.error : {};
+    var message = str(err.message) || 'the lobby did not admit this player';
+    var details = { status: status };
+    if (err.code) details.key = str(err.code);
+    if (status === 401 || status === 403) return fail('AUTH_REQUIRED', message, false, details);
+    if (status === 409 && Number(err.code) < 5000) return fail('FEATURE_OFF', message, false, details);
+    if (status === 400 || status === 404) return fail('BAD_REQUEST', message, false, details);
+    if (status === 429) return fail('RATE_LIMITED', message, true, details);
+    return fail('SERVER_ERROR', message, true, details);
   }
   async function lobbyAdmit(lobbyId) {
     var t = await getToken('lobby');
@@ -792,10 +839,10 @@
         body: JSON.stringify(body)
       }, 10000);
     } catch (e) { throw fail('NETWORK', 'the lobby could not be reached', true); }
-    var parsed = unwrapData((await readJSON(res)).json);
-    if (!res.ok || !parsed.ticket) throw fail('SERVER_ERROR', 'the lobby did not admit this player', true);
-    lobbyHold = str(parsed.lobby_id) || lobbyId || uid;
-    return str(parsed.ticket);
+    var json = (await readJSON(res)).json;
+    var parsed = unwrapData(json);
+    if (!res.ok || !parsed.ticket) throw admitFail(res.status, isObj(json) ? json : {});
+    return { ticket: str(parsed.ticket), lobby: str(parsed.lobby_id) || lobbyId || uid };
   }
   function openLobbySocket(ticket) {
     return new Promise(function (resolve, reject) {
@@ -812,31 +859,45 @@
       lobbyEpoch = epoch;
       var settled = false;
       ws.onopen = function () {
-        try {
-          ws.send(JSON.stringify(lobbyEnvelope('auth', { ticket: ticket, user_id: authState.user_id || '', game_uid: gameUid() }, '')));
-        } catch (e) {
-          if (!settled) { settled = true; reject(fail('NETWORK', 'the lobby socket could not be opened', true)); }
-          return;
-        }
+        ws.blaziumAuth = lobbyAsk(ws, lobbyEnvelope('auth', { ticket: ticket, user_id: str(tokens.lobby && tokens.lobby.user_id) || authState.user_id || '', game_uid: gameUid() }, ''));
         if (!settled) { settled = true; resolve(ws); }
       };
       ws.onmessage = function (ev) {
         var msg = null;
         try { msg = JSON.parse(str(ev && ev.data)); } catch (e) { msg = null; }
-        if (isObj(msg)) emit('lobby.message', msg);
+        if (!isObj(msg)) return;
+        if (lobbyWS === ws) lobbyAnswer(msg);
+        emit('lobby.message', msg);
       };
       ws.onerror = function () {
         if (!settled) { settled = true; reject(fail('NETWORK', 'the lobby socket could not be opened', true)); }
       };
+      ws.onclose = function () {
+        if (!settled) { settled = true; reject(fail('NETWORK', 'the lobby socket could not be opened', true)); }
+        if (lobbyWS === ws) closeLobby();
+      };
     });
   }
-  async function ensureLobby(params) {
+  var lobbyOpening = null; // calls at the same moment share one socket
+  function ensureLobby(params) {
+    if (lobbyOpening && lobbyOpening.epoch === epoch) return lobbyOpening.socket;
+    var mine = { epoch: epoch, socket: null };
+    lobbyOpening = mine;
+    var done = function () { if (lobbyOpening === mine) lobbyOpening = null; };
+    mine.socket = connectLobby(params);
+    mine.socket.then(done, done);
+    return mine.socket;
+  }
+  async function connectLobby(params) {
     if (lobbyWS && lobbyWS.readyState === 1 && lobbyEpoch === epoch) return lobbyWS;
     closeLobby();
-    var ticket = str(params && params.ticket);
-    if (!ticket) ticket = await lobbyAdmit(str(params && (params.lobby_id || params.lobby)));
-    else if (params && (params.lobby_id || params.lobby)) lobbyHold = str(params.lobby_id || params.lobby);
-    return openLobbySocket(ticket);
+    var ep = epoch;
+    var entry = { ticket: str(params && params.ticket), lobby: str(params && (params.lobby_id || params.lobby)) };
+    if (!entry.ticket) entry = await lobbyAdmit(entry.lobby);
+    // The player can change while the service answers. The new player's own call connects then.
+    if (ep !== epoch) throw fail('NETWORK', 'the sign-in changed', true);
+    lobbyHold = entry.lobby;
+    return openLobbySocket(entry.ticket);
   }
   async function lobbyOp(op, payload, params) {
     var ws;
@@ -845,6 +906,38 @@
     var env = lobbyEnvelope(op, payload, lobby);
     try { ws.send(JSON.stringify(env)); } catch (e) { return fail('NETWORK', 'the lobby socket could not send', true); }
     return ok({ request_id: env.id, lobby: lobby });
+  }
+
+  // lobby.create and lobby.join: ok only after the server made the lobby or let the player in.
+  async function lobbyEnter(op, params) {
+    var payload = {};
+    if (op === 'join_lobby') {
+      payload.lobby_id = str(params.lobby_id || params.lobby).trim();
+      if (!payload.lobby_id) return fail('BAD_REQUEST', 'lobby_id is required');
+      payload.game_uid = gameUid();
+    } else {
+      if (params.name !== undefined) payload.name = str(params.name);
+      if (params.sealed !== undefined) payload.sealed = params.sealed === true;
+      if (isObj(params.tags)) payload.tags = params.tags;
+    }
+    if (str(params.password)) payload.password = str(params.password);
+    if (op === 'create_lobby' && params.max_players !== undefined) {
+      if (!(Number.isInteger(params.max_players) && params.max_players > 0)) return fail('BAD_REQUEST', 'max_players must be a whole number above 0');
+      payload.max_players = params.max_players;
+    }
+    var ws;
+    try { ws = await ensureLobby(payload.lobby_id ? { lobby_id: payload.lobby_id, ticket: params.ticket } : { ticket: params.ticket }); } catch (e) { return toFail(e); }
+    var auth = await ws.blaziumAuth;
+    if (!auth.ok) {
+      if (lobbyWS === ws) closeLobby();
+      return auth;
+    }
+    var answer = await lobbyAsk(ws, lobbyEnvelope(op, payload, ''));
+    if (!answer.ok) return answer;
+    var id = str(answer.data.lobby_id) || payload.lobby_id;
+    if (!id) return fail('SERVER_ERROR', 'the lobby server named no lobby', true);
+    if (lobbyWS === ws) lobbyHold = id;
+    return ok(Object.assign({}, answer.data, { lobby_id: id }));
   }
 
   // ---------------------------------------------------------------- analytics queue, sessions and consent
@@ -3017,6 +3110,10 @@
         iceCache = {};
         closeLobby();
         return ok({});
+      case 'lobby.create':
+        return lobbyEnter('create_lobby', params);
+      case 'lobby.join':
+        return lobbyEnter('join_lobby', params);
       case 'lobby.send':
         return lobbyOp('game_action', { action_id: str(params.action_id), params: isObj(params.params) ? params.params : {} }, params);
       case 'lobby.start':

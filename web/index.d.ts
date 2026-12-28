@@ -261,6 +261,8 @@ export interface BlaziumWebClient {
     token(): Promise<BridgeResult>;
     iceServers(sessionId?: string): Promise<BridgeResult>;
     forget(): Promise<BridgeResult>;
+    create(options?: { name?: string; password?: string; max_players?: number; sealed?: boolean; tags?: Record<string, unknown> }): Promise<BridgeResult<{ lobby_id: string }>>;
+    join(lobbyId: string, options?: { password?: string }): Promise<BridgeResult<{ lobby_id: string }>>;
     send(actionId: string, params?: Record<string, unknown>): Promise<BridgeResult>;
     start(params?: Record<string, unknown>): Promise<BridgeResult>;
     ready(ready?: boolean): Promise<BridgeResult>;

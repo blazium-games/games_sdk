@@ -2,7 +2,9 @@
 
 ## Unreleased
 
+- Web SDK 1.7.0: a browser game can make and join a lobby with `lobby.create` and `lobby.join`. Both wait for the lobby server's answer. `lobby.send`, `lobby.chat` and the other lobby calls then use that lobby.
 - `BlaziumAPI_HoldSavedBugReports` holds the bug reports that wait on the device, and sends them again later with their old id. A game calls it before `BlaziumAPI_InitEx` when nothing may be sent, for example in a school. New reports are not held.
+- A bug report that waits on the device longer than seven days is deleted at the next start also when a younger one waits in front of it and cannot be sent.
 - Web SDK 1.6.3: a Scripted API call is sent again after a 504 only when our host sent it in place of a 503. Any other 504 can come after the script changed something, and a second try could change it twice.
 - The texts about `BlaziumAPI_RequestToken("server")` say that it also works in a game started from the launcher, from launcher 0.2.71 on. The library itself did not change.
 - Browser games can use `analytics.setConsentFromWindow` and `analytics.setScene`. The web SDK checks the saved notice version before it resumes play sessions.
