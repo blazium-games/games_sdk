@@ -1,5 +1,5 @@
 /*
- * Blazium web bridge SDK, version 1.6.1.
+ * Blazium web bridge SDK, version 1.6.2.
  *
  * Served by the play origin as /blazium-sdk.js and loaded early in <head>. It defines window.Blazium.
  * Plain ES2017, no inline script needed. Loading it twice is harmless.
@@ -12,7 +12,7 @@
   'use strict';
   if (!win || (win.Blazium && win.Blazium.__bridge)) return;
 
-  var VERSION = '1.6.1';
+  var VERSION = '1.6.2';
   var PROTO = '1.0';
   var SAPI = 'https://sapi.blazium.online';
   var MANIFEST = 'https://api.blazium.online/api/v1/runtime/games/';
@@ -1908,15 +1908,8 @@
         batch.ids.forEach(function (id) { delete unloadInflightIds[id]; });
       }
     }
-    if (nav && typeof nav.sendBeacon === 'function') {
-      try {
-        var blob = typeof win.Blob === 'function' ? new win.Blob([batch.body], { type: 'application/json' }) : batch.body;
-        if (nav.sendBeacon(url, blob)) {
-          removeQueueIds(batch.ids);
-          return true;
-        }
-      } catch (e) { /* ignore */ }
-    }
+    // A beacon cannot carry the required app and build headers or confirm
+    // acceptance. Leave the same event IDs queued for the next fetch.
     return false;
   }
 
@@ -2111,13 +2104,18 @@
     return true;
   }
 
-  async function sendPublicLaunchBatch(params) {
-    if (!win.fetch) return fail('NETWORK', 'fetch is not available', true);
-    var appId = analyticsAppId();
+  function launchBuildId(params) {
     var buildId = str(params.build_id).trim() || analyticsBuildId();
     if (!buildId && Array.isArray(params.events) && isObj(params.events[0])) {
       buildId = str(params.events[0].build_id).trim();
     }
+    return buildId;
+  }
+
+  async function sendPublicLaunchBatch(params) {
+    if (!win.fetch) return fail('NETWORK', 'fetch is not available', true);
+    var appId = analyticsAppId();
+    var buildId = launchBuildId(params);
     if (!appId || !buildId) {
       return fail('BAD_REQUEST', 'app_id and build_id are required to send launch events');
     }
@@ -3044,7 +3042,18 @@
           if (!authState.known || !authState.signed_in) {
             return sendPublicLaunchBatch(params);
           }
-          var relayed = await playPost(method, params);
+          var launchBuild = launchBuildId(params);
+          if (!launchBuild) return fail('BAD_REQUEST', 'build_id is required to send launch events');
+          // The play service checks the batch against the active build and
+          // each row against the batch. Preserve explicit mismatches for it.
+          var launch = Object.assign({}, params, {
+            launch_batch: true,
+            build_id: launchBuild,
+            events: params.events.map(function (event) {
+              return str(event.build_id).trim() ? event : Object.assign({}, event, { build_id: launchBuild });
+            })
+          });
+          var relayed = await playPost(method, launch);
           if (!relayed.ok && relayed.error && relayed.error.code === 'AUTH_REQUIRED') {
             return sendPublicLaunchBatch(params);
           }

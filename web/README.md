@@ -28,7 +28,7 @@ await analytics.levelComplete({ level: '1-1', score: 420, seconds: 32 });
 
 Analytics calls queue in IndexedDB (`blazium_analytics_v1`) with bounded size and age limits, dropping free events before sessions and purchases when full. Signed-out, embedded, and shared plays send directly to `POST https://api.blazium.online/api/v1/public/events` with `X-App-Id` and `X-Build-Id` headers and `partial: true` (no sign-in required).
 
-- **Tab close and hidden tabs:** `visibilitychange` (hidden) and `pagehide` flush synchronously with `fetch(..., { keepalive: true })` (or `navigator.sendBeacon` fallback), capped at 64 KiB, so events such as `level_complete` and `session_end` arrive even if the player closes the tab immediately.
+- **Tab close and hidden tabs** use `fetch(..., { keepalive: true })` on `visibilitychange` (hidden) and `pagehide`, capped at 64 KiB. If the browser cannot start the request, the events stay queued for retry with their original IDs. Retrying after a reload requires persistent storage.
 - **Reports turned off:** when the service answers 403 with code 4033, the SDK empties its queue and sends nothing more until the page is loaded again. Event calls answer `{ queued: false, reason: 'reporting_off' }`, and `analytics.flush` answers `FEATURE_OFF`.
 - **Sessions:** `session_id` is shared with the play page's `<meta name="blazium-session-id">` and heartbeat. Returning after a pause longer than 30 minutes ends the old session and starts a new one. Unclosed previous sessions emit a recovery `session_end` at the next start.
 - **Blocked storage:** When running in a sandboxed or storage-blocked iframe, the SDK sends immediately with `anonymous: true` and no `install_id`, without writing storage.
@@ -84,7 +84,7 @@ A result is `{ ok: true, data }` or `{ ok: false, error: { code, message, retrya
 | `player.achievement` | Unlock an achievement. `slug` is the id. |
 | `player.stat` | Set a stat. `slug` and `value`. |
 | `player.event` | Record one signed-in progress event. |
-| `player.events` | Record a signed-in batch. `request_id` is generated automatically when omitted. |
+| `player.events` | Record a signed-in batch. The SDK generates a missing `request_id`. For partial batches containing only launch milestones, it sets `launch_batch` and fills missing build IDs from the batch or the running game. |
 | `player.transfer` | Move items to Steam. |
 | `chat.token` | A short-lived chat password for this player. |
 | `analytics.configure` | Configure `app_id`, `build_id`, versions, consent and queue bounds. |
