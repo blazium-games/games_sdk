@@ -11,6 +11,11 @@
       "format": "uuid",
       "description": "Asset UID of this game on blazium.games. Same value as BLAZIUM_GAMES_APP_ID."
     },
+    "ads_app_uid": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Optional App ID from the Advertising page. Leave it out to disable the ad calls."
+    },
     "mode": {
       "type": "string",
       "enum": ["launcher", "standalone"],

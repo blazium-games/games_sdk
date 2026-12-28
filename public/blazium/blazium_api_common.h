@@ -3,8 +3,13 @@
 
 #include <stdint.h>
 
-#define BLAZIUM_SDK_VERSION "2.4.17"
+#define BLAZIUM_SDK_VERSION "2.4.18"
+#if defined(BLAZIUM_SDK_TESTING)
+// Keep the in-process fixture separate from a running launcher.
+#define BLAZIUM_PIPE_NAME_WIN "\\\\.\\pipe\\blazium-sdk-fixture"
+#else
 #define BLAZIUM_PIPE_NAME_WIN "\\\\.\\pipe\\blazium"
+#endif
 #define BLAZIUM_PIPE_LEAF "blazium.sock"
 
 typedef char BlaziumErrMsg[1024];

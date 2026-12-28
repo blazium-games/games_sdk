@@ -169,3 +169,21 @@ S_API const char *S_CALLTYPE BlaziumAPI_SetUserDir(const char *path);
 // the next call, also after Shutdown. A request that has begun still ends. A held report keeps its seven days.
 // It does not hold a new report: BlaziumAPI_ReportInGameBug sends that one. Always {"ok":true}.
 S_API const char *S_CALLTYPE BlaziumAPI_HoldSavedBugReports(int32_t hold);
+
+// ---- Optional contextual ads -----------------------------------------------------------------------
+// Set ads_app_uid in game.blaze to the App ID from Advertising. Sign-in is required. Leave it out
+// for education, class projects and games for children. No calls are needed if ads are disabled.
+// Config, Request and Flush run in the background. While "pending":true, repeat the same call
+// with the same arguments to collect its result. Only "fill":true means an ad can be shown.
+// Config returns enabled and placements. Request accepts e.g. {"formats":["text","image"],"language":"en"}.
+// Use {"no_ads":true} to discard pending work and opt out. To resume after permission, include
+// "no_ads":false in the next request. Do not include any player data.
+// Show label beside the creative. Always allow skipping. A media creative has a temporary local_path.
+// Only live ads include creative.report_url. Open it only when the player presses Report ad.
+// AdsReport accepts {"type":"impression"}, "close", "error" or "click". Count only after half is visible
+// for one second, or two seconds of audio/video playback. Opening click_url already reports the click.
+// Flush sends up to 100 queued events and returns accepted and refused. Nothing is saved between runs.
+S_API const char *S_CALLTYPE BlaziumAPI_AdsConfig();
+S_API const char *S_CALLTYPE BlaziumAPI_AdsRequest(const char *placement, const char *ctx_json);
+S_API const char *S_CALLTYPE BlaziumAPI_AdsReport(const char *delivery, const char *event_json);
+S_API const char *S_CALLTYPE BlaziumAPI_AdsFlush();
