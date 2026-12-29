@@ -74,7 +74,7 @@ A result is `{ ok: true, data }` or `{ ok: false, error: { code, message, retrya
 | `lobby.start` | Send the `start_game` action. |
 | `lobby.ready` | Send the `ready` action. `ready` defaults to true. |
 | `lobby.kick` | Send the `kick` action. `peer_id` is the player to remove. |
-| `lobby.chat` | Send a lobby chat message. `message` is at most 256 characters. |
+| `lobby.chat` | Send a lobby chat message. `message` is at most 256 characters. Success means the page sent the request. The server can still refuse it. |
 | `lobby.data` | Read lobby `public_data` and `tags`. `keys` is optional. |
 | `bugs.report` | File a bug through `POST /blazium/bug`. |
 | `bugs.notices` | List bug notices for this play session. |
@@ -120,4 +120,8 @@ A result is `{ ok: true, data }` or `{ ok: false, error: { code, message, retrya
 
 ## Events
 
-`godotOnEvent` receives `(name, json)`. The names a game sees include `ready`, `auth.changed`, `lobby.credentials_invalidated`, `lobby.message` (what the lobby server sent), `lobby.closed` (the lobby connection ended by itself), `wallet.updated`, `focus.gained`, `focus.lost`, `lifecycle.visible`, `lifecycle.hidden`, `net.online`, `net.offline`, `overlay.changed`, `launch.intent`, `audio.host_mute`, and `lifecycle.fullscreen`. `getInitDataJson()` is the init payload the host sent, or `{}` before it arrives.
+When `lobby.chat` succeeds, keep `data.request_id`. A later refusal with `CHAT_REJECTED` raises `lobby.chat_rejected` with `{ request_id, code, message }` for that request. The player stays in the lobby. The raw reply still arrives through `lobby.message` for compatibility. Use one of the two events to display the refusal. The page tracks the last 64 unanswered chat requests on that connection.
+
+Engine adapters can listen without replacing the game's event callback. Check that `typeof window.Blazium.onLobbyChatRejected === "function"`, then call `const unsubscribe = window.Blazium.onLobbyChatRejected(fn)`. Before sending chat, register `fn` to receive the same fields as an object, not a JSON string. Call `unsubscribe()` when leaving the scene. Older pages still return refusals through `lobby.message`.
+
+`godotOnEvent` receives `(name, json)`. The names a game sees include `ready`, `auth.changed`, `lobby.credentials_invalidated`, `lobby.message` (what the lobby server sent), `lobby.chat_rejected`, `lobby.closed` (the lobby connection ended by itself), `wallet.updated`, `focus.gained`, `focus.lost`, `lifecycle.visible`, `lifecycle.hidden`, `net.online`, `net.offline`, `overlay.changed`, `launch.intent`, `audio.host_mute`, and `lifecycle.fullscreen`. `getInitDataJson()` is the init payload the host sent, or `{}` before it arrives.

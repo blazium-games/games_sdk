@@ -1,5 +1,5 @@
 /*
- * Blazium web bridge SDK, version 1.7.1.
+ * Blazium web bridge SDK, version 1.8.0.
  *
  * Served by the play origin as /blazium-sdk.js and loaded early in <head>. It defines window.Blazium.
  * Plain ES2017, no inline script needed. Loading it twice is harmless.
@@ -12,7 +12,7 @@
   'use strict';
   if (!win || (win.Blazium && win.Blazium.__bridge)) return;
 
-  var VERSION = '1.7.1';
+  var VERSION = '1.8.0';
   var PROTO = '1.0';
   var SAPI = 'https://sapi.blazium.online';
   var MANIFEST = 'https://api.blazium.online/api/v1/runtime/games/';
@@ -738,6 +738,21 @@
     return ok(parsed);
   }
 
+  // Engine adapters can listen without replacing the game's single godotOnEvent handler.
+  var chatRejectionListeners = new Set();
+  function onLobbyChatRejected(fn) {
+    if (typeof fn !== 'function') return noop;
+    var listener = function (reply) { fn(reply); };
+    chatRejectionListeners.add(listener);
+    return function () { chatRejectionListeners.delete(listener); };
+  }
+  function chatRejected(msg) {
+    var reply = { request_id: str(msg.id), code: msg.err.code, message: str(msg.err.msg || msg.err.message) };
+    emit('lobby.chat_rejected', reply);
+    Array.from(chatRejectionListeners).forEach(function (listener) {
+      try { listener(Object.assign({}, reply)); } catch (e) { warn('chat rejection callback threw'); }
+    });
+  }
   var lobbyWS = null;
   var lobbyEpoch = -1;
   var lobbySeq = 1;
@@ -894,12 +909,19 @@
         ws.blaziumAuth = lobbyAsk(ws, lobbyEnvelope('auth', { ticket: ticket, user_id: str(tokens.lobby && tokens.lobby.user_id) || authState.user_id || '', game_uid: gameUid() }, ''));
         if (!settled) { settled = true; resolve(ws); }
       };
+      ws.blaziumChats = new Set();
       ws.onmessage = function (ev) {
         var msg = null;
         try { msg = JSON.parse(str(ev && ev.data)); } catch (e) { msg = null; }
         if (!isObj(msg)) return;
         if (ws.blaziumLeft) { ws.blaziumLeft(msg); return; }
-        if (lobbyWS === ws) lobbyAnswer(msg);
+        if (lobbyWS === ws) {
+          lobbyAnswer(msg);
+          if (typeof msg.ok === 'boolean' && ws.blaziumChats.delete(str(msg.id)) &&
+              !msg.ok && isObj(msg.err) && msg.err.code === 'CHAT_REJECTED') {
+            chatRejected(msg);
+          }
+        }
         emit('lobby.message', msg);
       };
       ws.onerror = function () {
@@ -950,6 +972,11 @@
     var lobby = str(params && (params.lobby || params.lobby_id)) || lobbyHold;
     var env = lobbyEnvelope(op, payload, lobby);
     try { ws.send(JSON.stringify(env)); } catch (e) { return fail('NETWORK', 'the lobby socket could not send', true); }
+    if (op === 'chat_lobby') {
+      // Only remember IDs, never the player's text. Discard unanswered IDs with the socket.
+      ws.blaziumChats.add(env.id);
+      if (ws.blaziumChats.size > 64) ws.blaziumChats.delete(ws.blaziumChats.values().next().value);
+    }
     return ok({ request_id: env.id, lobby: lobby });
   }
 
@@ -3437,6 +3464,7 @@
       });
       try { Object.defineProperty(fn, 'getSessionId', { value: sdk.getSessionId, enumerable: false, configurable: true, writable: false }); } catch (e) { /* ignore */ }
       try { Object.defineProperty(fn, 'getAgreedSessionId', { value: sdk.getAgreedSessionId, enumerable: false, configurable: true, writable: false }); } catch (e) { /* ignore */ }
+      try { Object.defineProperty(fn, 'onLobbyChatRejected', { value: sdk.onLobbyChatRejected, enumerable: false, configurable: true, writable: false }); } catch (e) { /* ignore */ }
       try { Object.defineProperty(fn, '__bridge', { value: true, enumerable: false, configurable: true, writable: false }); } catch (e) { /* ignore */ }
     }
     try {
@@ -3463,6 +3491,7 @@
   };
   Object.defineProperty(api, 'getSessionId', { value: getAnalyticsSessionId, enumerable: false });
   Object.defineProperty(api, 'getAgreedSessionId', { value: getAgreedSessionId, enumerable: false });
+  Object.defineProperty(api, 'onLobbyChatRejected', { value: onLobbyChatRejected, enumerable: false });
   Object.defineProperty(api, '__bridge', { value: true });
   Object.freeze(api);
   publish(api);
